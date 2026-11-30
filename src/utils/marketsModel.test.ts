@@ -142,7 +142,7 @@ test('formatCompactVolume, quoteSourceLabelText, and buildIllustrativeCandles pr
 
   assert.equal(quoteSourceLabelText('live'), 'Live Exchange Feed');
   assert.equal(quoteSourceLabelText('cached'), 'Cached Market Data');
-  assert.equal(quoteSourceLabelText('reference'), 'Sandbox Reference Quote');
+  assert.equal(quoteSourceLabelText('reference'), 'Reference Quote');
   assert.equal(quoteSourceLabelText('unavailable'), 'Feed Offline');
 
   const candles = buildIllustrativeCandles({

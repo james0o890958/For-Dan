@@ -3,24 +3,24 @@ import { asyncHandler } from '../middleware/security';
 
 const router = Router();
 
-const BINANCE_DATA_BASE = 'https://data-api.binance.vision/api/v3';
+const KRAKEN_API_BASE = 'https://api.kraken.com/0/public';
 
-const SUPPORTED_PAIRS: Record<string, string> = {
-  'BTC/USDT': 'BTCUSDT',
-  'ETH/USDT': 'ETHUSDT',
-  'XRP/USDT': 'XRPUSDT',
-  'LTC/USDT': 'LTCUSDT',
-  'BCH/USDT': 'BCHUSDT',
-  'TRX/USDT': 'TRXUSDT',
-  'SOL/USDT': 'SOLUSDT',
+const SUPPORTED_PAIRS: Record<string, { krakenPair: string; base: string; quote: string }> = {
+  'BTC/USDT': { krakenPair: 'XBTUSDT', base: 'BTC', quote: 'USDT' },
+  'ETH/USDT': { krakenPair: 'ETHUSDT', base: 'ETH', quote: 'USDT' },
+  'XRP/USDT': { krakenPair: 'XRPUSDT', base: 'XRP', quote: 'USDT' },
+  'LTC/USDT': { krakenPair: 'LTCUSDT', base: 'LTC', quote: 'USDT' },
+  'BCH/USDT': { krakenPair: 'BCHUSDT', base: 'BCH', quote: 'USDT' },
+  'TRX/USDT': { krakenPair: 'TRXUSDT', base: 'TRX', quote: 'USDT' },
+  'SOL/USDT': { krakenPair: 'SOLUSDT', base: 'SOL', quote: 'USDT' },
 };
 
-const TIMEFRAME_TO_INTERVAL: Record<string, { interval: string; limit: number }> = {
-  '15M': { interval: '15m', limit: 48 },
-  '1H': { interval: '1h', limit: 48 },
-  '4H': { interval: '4h', limit: 48 },
-  '1D': { interval: '1d', limit: 45 },
-  '1W': { interval: '1w', limit: 36 },
+const TIMEFRAME_TO_INTERVAL: Record<string, { interval: number; limit: number }> = {
+  '15M': { interval: 15, limit: 48 },
+  '1H': { interval: 60, limit: 48 },
+  '4H': { interval: 240, limit: 48 },
+  '1D': { interval: 1440, limit: 45 },
+  '1W': { interval: 10080, limit: 36 },
 };
 
 interface CacheEntry<T> {
@@ -45,7 +45,7 @@ function setCached<T>(key: string, data: T, ttlMs: number) {
 }
 
 type PairResolutionResult =
-  | { status: 'ok'; pairSymbol: string; venueSymbol: string }
+  | { status: 'ok'; pairSymbol: string; krakenPair: string }
   | { status: 'malformed' }
   | { status: 'unknown' };
 
@@ -59,11 +59,11 @@ function resolvePairSymbol(rawSymbol: string): PairResolutionResult {
 
   const normalized = decoded.trim().toUpperCase();
   if (SUPPORTED_PAIRS[normalized]) {
-    return { status: 'ok', pairSymbol: normalized, venueSymbol: SUPPORTED_PAIRS[normalized] };
+    return { status: 'ok', pairSymbol: normalized, krakenPair: SUPPORTED_PAIRS[normalized].krakenPair };
   }
-  const byVenue = Object.entries(SUPPORTED_PAIRS).find(([, venue]) => venue === normalized);
-  if (byVenue) {
-    return { status: 'ok', pairSymbol: byVenue[0], venueSymbol: byVenue[1] };
+  const byKraken = Object.entries(SUPPORTED_PAIRS).find(([, info]) => info.krakenPair === normalized);
+  if (byKraken) {
+    return { status: 'ok', pairSymbol: byKraken[0], krakenPair: byKraken[1].krakenPair };
   }
   return { status: 'unknown' };
 }
@@ -79,12 +79,16 @@ function formatCandleTimeLabel(openTimeMs: number, timeframe: string): string {
   return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
 }
 
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 4500): Promise<T> {
+async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 5000): Promise<T> {
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) {
     throw new Error(`Market upstream returned HTTP ${res.status}`);
   }
-  return (await res.json()) as T;
+  const json = (await res.json()) as { error?: string[]; result?: unknown };
+  if (json.error && Array.isArray(json.error) && json.error.length > 0) {
+    throw new Error(`Kraken upstream error: ${json.error.join(', ')}`);
+  }
+  return json as T;
 }
 
 router.get(
@@ -103,39 +107,56 @@ router.get(
     }
 
     try {
-      const venueList = Object.values(SUPPORTED_PAIRS);
-      const symbolsParam = encodeURIComponent(JSON.stringify(venueList));
-      const raw = await fetchJsonWithTimeout<
-        Array<{
-          symbol: string;
-          lastPrice: string;
-          priceChangePercent: string;
-          highPrice: string;
-          lowPrice: string;
-          volume: string;
-        }>
-      >(`${BINANCE_DATA_BASE}/ticker/24hr?symbols=${symbolsParam}`);
+      const krakenPairs = Object.values(SUPPORTED_PAIRS).map((p) => p.krakenPair).join(',');
+      const raw = await fetchJsonWithTimeout<{
+        result: Record<
+          string,
+          {
+            a: [string, string, string];
+            b: [string, string, string];
+            c: [string, string];
+            v: [string, string];
+            p: [string, string];
+            h: [string, string];
+            l: [string, string];
+            o: string;
+          }
+        >;
+      }>(`${KRAKEN_API_BASE}/Ticker?pair=${krakenPairs}`);
 
-      const byVenue = new Map(raw.map((item) => [item.symbol, item]));
+      const resultMap = new Map<string, any>();
+      if (raw.result) {
+        for (const [k, v] of Object.entries(raw.result)) {
+          resultMap.set(k.toUpperCase(), v);
+        }
+      }
+
       const nowIso = new Date().toISOString();
 
-      const tickers = Object.entries(SUPPORTED_PAIRS).map(([pairSymbol, venueSymbol]) => {
-        const item = byVenue.get(venueSymbol);
+      const tickers = Object.entries(SUPPORTED_PAIRS).map(([pairSymbol, info]) => {
+        const item =
+          resultMap.get(info.krakenPair) ||
+          Array.from(resultMap.entries()).find(([k]) => k.includes(info.base))?.[1];
+
+        const lastPrice = item ? Number(item.c[0]) : 0;
+        const openPrice = item && item.o ? Number(item.o) : lastPrice;
+        const change24hPct = openPrice > 0 ? ((lastPrice - openPrice) / openPrice) * 100 : 0;
+
         return {
           symbol: pairSymbol,
-          venueSymbol,
-          price: item ? Number(item.lastPrice) : 0,
-          change24hPct: item ? Number(item.priceChangePercent) : 0,
-          high24h: item ? Number(item.highPrice) : 0,
-          low24h: item ? Number(item.lowPrice) : 0,
-          volume24h: item ? Number(item.volume) : 0,
-          dataStatus: item && Number(item.lastPrice) > 0 ? 'live' : 'unavailable',
+          venueSymbol: info.krakenPair,
+          price: lastPrice,
+          change24hPct,
+          high24h: item && item.h ? Number(item.h[1]) : lastPrice,
+          low24h: item && item.l ? Number(item.l[1]) : lastPrice,
+          volume24h: item && item.v ? Number(item.v[1]) : 0,
+          dataStatus: item && lastPrice > 0 ? ('live' as const) : ('unavailable' as const),
           updatedAt: nowIso,
         };
       });
 
       const payload = {
-        providerName: 'Spot Market Feed',
+        providerName: 'Kraken Spot Market Feed',
         dataStatus: 'live' as const,
         syncedAt: nowIso,
         tickers,
@@ -172,7 +193,7 @@ router.get(
     const tfRaw = String(req.query.timeframe || '1H').trim().toUpperCase();
     const tfConfig = TIMEFRAME_TO_INTERVAL[tfRaw] ?? TIMEFRAME_TO_INTERVAL['1H'];
     const effectiveTf = TIMEFRAME_TO_INTERVAL[tfRaw] ? tfRaw : '1H';
-    const cacheKey = `candles:${resolved.venueSymbol}:${effectiveTf}`;
+    const cacheKey = `candles:${resolved.krakenPair}:${effectiveTf}`;
 
     const cached = getCached<unknown[]>(cacheKey);
     if (cached) {
@@ -189,19 +210,32 @@ router.get(
     }
 
     try {
-      const klines = await fetchJsonWithTimeout<Array<[number, string, string, string, string, string]>>(
-        `${BINANCE_DATA_BASE}/klines?symbol=${resolved.venueSymbol}&interval=${tfConfig.interval}&limit=${tfConfig.limit}`
-      );
+      const raw = await fetchJsonWithTimeout<{
+        result: Record<string, Array<[number, string, string, string, string, string, string, number]>>;
+      }>(`${KRAKEN_API_BASE}/OHLC?pair=${resolved.krakenPair}&interval=${tfConfig.interval}`);
 
-      const candles = klines.map((k) => ({
-        timestamp: k[0],
-        timeLabel: formatCandleTimeLabel(k[0], effectiveTf),
-        open: Number(k[1]),
-        high: Number(k[2]),
-        low: Number(k[3]),
-        close: Number(k[4]),
-        volume: Number(k[5]),
-      }));
+      let klines: Array<[number, string, string, string, string, string, string, number]> = [];
+      if (raw.result) {
+        for (const [k, v] of Object.entries(raw.result)) {
+          if (Array.isArray(v)) {
+            klines = v;
+            break;
+          }
+        }
+      }
+
+      const candles = klines.map((k) => {
+        const timestampMs = Number(k[0]) * 1000;
+        return {
+          timestamp: timestampMs,
+          timeLabel: formatCandleTimeLabel(timestampMs, effectiveTf),
+          open: Number(k[1]),
+          high: Number(k[2]),
+          low: Number(k[3]),
+          close: Number(k[4]),
+          volume: Number(k[6]),
+        };
+      });
 
       setCached(cacheKey, candles, 8000);
       res.json({
@@ -214,12 +248,12 @@ router.get(
         },
       });
     } catch (err) {
-    res.status(503).json({
-      ok: false,
-      code: 'CANDLES_UNAVAILABLE',
-      message: err instanceof Error ? err.message : 'Unable to fetch candlestick data.',
-    });
-  }
+      res.status(503).json({
+        ok: false,
+        code: 'CANDLES_UNAVAILABLE',
+        message: err instanceof Error ? err.message : 'Unable to fetch candlestick data.',
+      });
+    }
   })
 );
 
@@ -240,40 +274,58 @@ router.get(
       return;
     }
 
-  const limitParam = Math.min(100, Math.max(5, Number(req.query.limit) || 50));
-  const cacheKey = `orderbook:${resolved.venueSymbol}:${limitParam}`;
-  const cached = getCached<Record<string, unknown>>(cacheKey);
-  if (cached) {
-    res.json({ ok: true, data: { ...cached, isCached: true } });
-    return;
-  }
+    const limitParam = Math.min(100, Math.max(5, Number(req.query.limit) || 50));
+    const cacheKey = `orderbook:${resolved.krakenPair}:${limitParam}`;
+    const cached = getCached<Record<string, unknown>>(cacheKey);
+    if (cached) {
+      res.json({ ok: true, data: { ...cached, isCached: true } });
+      return;
+    }
 
-  try {
-    const depth = await fetchJsonWithTimeout<{
-      lastUpdateId: number;
-      bids: Array<[string, string]>;
-      asks: Array<[string, string]>;
-    }>(`${BINANCE_DATA_BASE}/depth?symbol=${resolved.venueSymbol}&limit=${limitParam}`);
+    try {
+      const raw = await fetchJsonWithTimeout<{
+        result: Record<
+          string,
+          {
+            bids: Array<[string, string, number]>;
+            asks: Array<[string, string, number]>;
+          }
+        >;
+      }>(`${KRAKEN_API_BASE}/Depth?pair=${resolved.krakenPair}&count=${limitParam}`);
 
-    const bids = depth.bids.map(([p, q]) => [Number(p), Number(q)] as [number, number]);
-    const asks = depth.asks.map(([p, q]) => [Number(p), Number(q)] as [number, number]);
+      let depth: { bids: Array<[string, string, number]>; asks: Array<[string, string, number]> } | undefined;
+      if (raw.result) {
+        for (const v of Object.values(raw.result)) {
+          if (v && Array.isArray((v as any).bids) && Array.isArray((v as any).asks)) {
+            depth = v as any;
+            break;
+          }
+        }
+      }
 
-    const payload = {
-      symbol: resolved.pairSymbol,
-      lastUpdateId: depth.lastUpdateId,
-      bids,
-      asks,
-      updatedAt: new Date().toISOString(),
-    };
-    setCached(cacheKey, payload, 2500);
-    res.json({ ok: true, data: { ...payload, isCached: false } });
-  } catch (err) {
-    res.status(503).json({
-      ok: false,
-      code: 'ORDERBOOK_UNAVAILABLE',
-      message: err instanceof Error ? err.message : 'Unable to fetch order book depth.',
-    });
-  }
+      if (!depth) {
+        throw new Error('Order book depth data not found in Kraken response.');
+      }
+
+      const bids = depth.bids.map(([p, q]) => [Number(p), Number(q)] as [number, number]);
+      const asks = depth.asks.map(([p, q]) => [Number(p), Number(q)] as [number, number]);
+
+      const payload = {
+        symbol: resolved.pairSymbol,
+        lastUpdateId: Date.now(),
+        bids,
+        asks,
+        updatedAt: new Date().toISOString(),
+      };
+      setCached(cacheKey, payload, 2500);
+      res.json({ ok: true, data: { ...payload, isCached: false } });
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        code: 'ORDERBOOK_UNAVAILABLE',
+        message: err instanceof Error ? err.message : 'Unable to fetch order book depth.',
+      });
+    }
   })
 );
 
@@ -294,54 +346,66 @@ router.get(
       return;
     }
 
-  const limitParam = Math.min(50, Math.max(5, Number(req.query.limit) || 25));
-  const cacheKey = `trades:${resolved.venueSymbol}:${limitParam}`;
-  const cached = getCached<Record<string, unknown>>(cacheKey);
-  if (cached) {
-    res.json({ ok: true, data: { ...cached, isCached: true } });
-    return;
-  }
+    const limitParam = Math.min(50, Math.max(5, Number(req.query.limit) || 25));
+    const cacheKey = `trades:${resolved.krakenPair}:${limitParam}`;
+    const cached = getCached<Record<string, unknown>>(cacheKey);
+    if (cached) {
+      res.json({ ok: true, data: { ...cached, isCached: true } });
+      return;
+    }
 
-  try {
-    const rawTrades = await fetchJsonWithTimeout<
-      Array<{
-        id: number;
-        price: string;
-        qty: string;
-        quoteQty: string;
-        time: number;
-        isBuyerMaker: boolean;
-      }>
-    >(`${BINANCE_DATA_BASE}/trades?symbol=${resolved.venueSymbol}&limit=${limitParam}`);
+    try {
+      const raw = await fetchJsonWithTimeout<{
+        result: Record<string, Array<[string, string, number, string, string, string]>>;
+      }>(`${KRAKEN_API_BASE}/Trades?pair=${resolved.krakenPair}`);
 
-    // Sort newest first; in Binance trades, isBuyerMaker=true means taker was seller
-    const trades = rawTrades
-      .slice()
-      .sort((a, b) => b.time - a.time)
-      .map((t) => ({
-        id: String(t.id),
+      let rawTrades: Array<[string, string, number, string, string, string]> = [];
+      if (raw.result) {
+        for (const v of Object.values(raw.result)) {
+          if (Array.isArray(v)) {
+            rawTrades = v as any;
+            break;
+          }
+        }
+      }
+
+      const sortedTrades = rawTrades
+        .slice()
+        .sort((a, b) => b[2] - a[2])
+        .slice(0, limitParam);
+
+      const trades = sortedTrades.map((t, idx) => {
+        const price = Number(t[0]);
+        const qty = Number(t[1]);
+        const timeSec = Number(t[2]);
+        const timeMs = Math.floor(timeSec * 1000);
+        const side = t[3] === 'b' ? ('buy' as const) : ('sell' as const);
+
+        return {
+          id: `${timeMs}-${idx}-${t[0]}`,
+          symbol: resolved.pairSymbol,
+          price,
+          quantity: qty,
+          quoteAmount: price * qty,
+          side,
+          timestamp: new Date(timeMs).toISOString(),
+        };
+      });
+
+      const payload = {
         symbol: resolved.pairSymbol,
-        price: Number(t.price),
-        quantity: Number(t.qty),
-        quoteAmount: Number(t.quoteQty),
-        side: t.isBuyerMaker ? ('sell' as const) : ('buy' as const),
-        timestamp: new Date(t.time).toISOString(),
-      }));
-
-    const payload = {
-      symbol: resolved.pairSymbol,
-      trades,
-      updatedAt: new Date().toISOString(),
-    };
-    setCached(cacheKey, payload, 2500);
-    res.json({ ok: true, data: { ...payload, isCached: false } });
-  } catch (err) {
-    res.status(503).json({
-      ok: false,
-      code: 'TRADES_UNAVAILABLE',
-      message: err instanceof Error ? err.message : 'Unable to fetch recent market trades.',
-    });
-  }
+        trades,
+        updatedAt: new Date().toISOString(),
+      };
+      setCached(cacheKey, payload, 2500);
+      res.json({ ok: true, data: { ...payload, isCached: false } });
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        code: 'TRADES_UNAVAILABLE',
+        message: err instanceof Error ? err.message : 'Unable to fetch recent market trades.',
+      });
+    }
   })
 );
 

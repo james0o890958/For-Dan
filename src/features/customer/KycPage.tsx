@@ -8,11 +8,14 @@ export const KycPage: React.FC = () => {
   const { currentProfile, currentUserKyc, submitKyc } = useAppState();
 
   const [fullName, setFullName] = useState(currentProfile?.fullName ?? '');
-  const [country, setCountry] = useState(currentUserKyc?.country ?? '');
+  const [country, setCountry] = useState(currentUserKyc?.country ?? 'United States');
+  const [dateOfBirth, setDateOfBirth] = useState('');
+  const [residentialAddress, setResidentialAddress] = useState('');
   const [documentType, setDocumentType] = useState<'National ID' | 'Passport' | 'Driver License'>(
-    currentUserKyc?.documentType ?? 'Passport'
+    currentUserKyc?.documentType ?? 'Driver License'
   );
   const [documentNumber, setDocumentNumber] = useState('');
+  const [ssnItin, setSsnItin] = useState('');
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   if (!currentProfile) {
@@ -20,7 +23,7 @@ export const KycPage: React.FC = () => {
       <CustomerLayout title="KYC Verification">
         <EmptyState
           title="Sign in to submit KYC"
-          description="Identity verification and sanctions screening are required before cryptocurrency deposits, spot trading, or withdrawals."
+          description="Identity verification and sanctions screening are required before cryptocurrency deposits, trading, or withdrawals."
           action={
             <Link
               to="/login"
@@ -39,6 +42,10 @@ export const KycPage: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!fullName.trim() || !country.trim() || !documentNumber.trim() || !dateOfBirth.trim() || !residentialAddress.trim()) {
+      setFeedback({ ok: false, message: 'Please complete all required identity and address fields.' } as any);
+      return;
+    }
     const res = submitKyc({
       fullName,
       country,
@@ -48,6 +55,7 @@ export const KycPage: React.FC = () => {
     setFeedback({ ok: res.ok, text: res.message });
     if (res.ok) {
       setDocumentNumber('');
+      setSsnItin('');
     }
   };
 
@@ -60,7 +68,7 @@ export const KycPage: React.FC = () => {
             <KycStatusLabel status={currentProfile.kycStatus} />
           </div>
           <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-            Identity verification and sanctions screening are required prior to issuing custody deposit addresses, executing spot orders, or requesting withdrawals.
+            Identity verification, sanctions screening, and US regulatory compliance are required prior to issuing custody deposit addresses, executing trades, or requesting withdrawals.
           </p>
 
           {currentProfile.kycStatus === 'rejected' && currentUserKyc?.rejectionReason && (
@@ -79,7 +87,7 @@ export const KycPage: React.FC = () => {
                 <dd className="font-medium mt-0.5">{currentUserKyc.fullName}</dd>
               </div>
               <div>
-                <dt className="text-[#686D76] dark:text-[#7E828A]">Country</dt>
+                <dt className="text-[#686D76] dark:text-[#7E828A]">Country / Region</dt>
                 <dd className="font-medium mt-0.5">{currentUserKyc.country}</dd>
               </div>
               <div>
@@ -110,7 +118,7 @@ export const KycPage: React.FC = () => {
             <h2 className="text-base font-semibold">
               {currentProfile.kycStatus === 'rejected'
                 ? 'Resubmit Identity Verification'
-                : 'Submit Identity Verification'}
+                : 'Submit US Identity Verification'}
             </h2>
 
             <div>
@@ -122,6 +130,7 @@ export const KycPage: React.FC = () => {
                 type="text"
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
+                placeholder="Enter your legal full name"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm focus:outline-none focus:border-[#004AE2]"
               />
             </div>
@@ -136,11 +145,40 @@ export const KycPage: React.FC = () => {
                   type="text"
                   value={country}
                   onChange={(e) => setCountry(e.target.value)}
-                  placeholder="e.g. United Kingdom"
+                  placeholder="United States"
                   className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm focus:outline-none focus:border-[#004AE2]"
                 />
               </div>
 
+              <div>
+                <label htmlFor="kyc-dob" className="block text-xs font-medium mb-1.5">
+                  Date of Birth
+                </label>
+                <input
+                  id="kyc-dob"
+                  type="date"
+                  value={dateOfBirth}
+                  onChange={(e) => setDateOfBirth(e.target.value)}
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm focus:outline-none focus:border-[#004AE2]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="kyc-address" className="block text-xs font-medium mb-1.5">
+                Residential Street Address
+              </label>
+              <input
+                id="kyc-address"
+                type="text"
+                value={residentialAddress}
+                onChange={(e) => setResidentialAddress(e.target.value)}
+                placeholder="Street address, City, State, ZIP Code"
+                className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm focus:outline-none focus:border-[#004AE2]"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label htmlFor="kyc-doc-type" className="block text-xs font-medium mb-1.5">
                   Government Document Type
@@ -155,25 +193,40 @@ export const KycPage: React.FC = () => {
                   }
                   className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm focus:outline-none focus:border-[#004AE2]"
                 >
+                  <option value="Driver License">Driver License / State ID</option>
                   <option value="Passport">Passport</option>
                   <option value="National ID">National ID</option>
-                  <option value="Driver License">Driver License</option>
                 </select>
               </div>
-            </div>
 
-            <div>
-              <label htmlFor="kyc-doc-num" className="block text-xs font-medium mb-1.5">
-                Government Document Number
-              </label>
-              <input
-                id="kyc-doc-num"
-                type="text"
-                value={documentNumber}
-                onChange={(e) => setDocumentNumber(e.target.value)}
-                placeholder="Enter document number"
-                className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm focus:outline-none focus:border-[#004AE2]"
-              />
+              <div>
+                <label htmlFor="kyc-doc-num" className="block text-xs font-medium mb-1.5">
+                  Document Number
+                </label>
+                <input
+                  id="kyc-doc-num"
+                  type="text"
+                  value={documentNumber}
+                  onChange={(e) => setDocumentNumber(e.target.value)}
+                  placeholder="Enter document ID"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm focus:outline-none focus:border-[#004AE2]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="kyc-ssn" className="block text-xs font-medium mb-1.5">
+                  SSN / ITIN (Last 4)
+                </label>
+                <input
+                  id="kyc-ssn"
+                  type="password"
+                  maxLength={4}
+                  value={ssnItin}
+                  onChange={(e) => setSsnItin(e.target.value)}
+                  placeholder="••••"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm focus:outline-none focus:border-[#004AE2]"
+                />
+              </div>
             </div>
 
             {feedback && (
@@ -191,14 +244,14 @@ export const KycPage: React.FC = () => {
               type="submit"
               className="px-6 h-11 rounded-full bg-[#004AE2] text-white text-sm font-semibold hover:bg-[#003ec0]"
             >
-              {currentProfile.kycStatus === 'rejected' ? 'Resubmit KYC' : 'Submit KYC'}
+              {currentProfile.kycStatus === 'rejected' ? 'Resubmit Verification' : 'Submit US Verification'}
             </button>
           </form>
         ) : (
           <div className="rounded-xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-4 text-xs text-[#686D76] dark:text-[#7E828A]">
             {currentProfile.kycStatus === 'pending'
-              ? 'Your verification submission is queued for compliance review.'
-              : 'Your identity verification is approved. No further submission is needed.'}
+              ? 'Your identity verification submission is queued for compliance review.'
+              : 'Your identity verification is approved. Full exchange and trading access is enabled.'}
           </div>
         )}
       </div>

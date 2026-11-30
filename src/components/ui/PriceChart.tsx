@@ -280,7 +280,7 @@ export const PriceChart: React.FC<{
           className="mb-3 rounded-lg bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#24262E] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
         >
           <span className="text-[#4B5059] dark:text-[#9CA0A8]">
-            <strong className="text-[#D97706]">Illustrative Sandbox Curve</strong> · Historical exchange candlesticks are currently unavailable; plotted from reference pricing rather than live order history.
+            <strong className="text-[#D97706]">Historical Reference Curve</strong> · Historical exchange candlesticks are currently unavailable; plotted from reference pricing rather than live order history.
           </span>
           <button
             type="button"

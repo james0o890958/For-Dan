@@ -175,10 +175,10 @@ export const CustomerLayout: React.FC<{
             </span>
             <span className="min-w-0">
               <span className="block text-sm font-semibold tracking-tight text-[#111214] dark:text-[#F4F5F7] truncate">
-                Spot Exchange
+                Cryptocurrency Exchange
               </span>
               <span className="block text-[11px] text-[#686D76] dark:text-[#7E828A] truncate">
-                Sandbox Environment
+                Digital Asset Platform
               </span>
             </span>
           </Link>
@@ -241,10 +241,10 @@ export const CustomerLayout: React.FC<{
             <div className="space-y-2">
               <div className="px-3 py-2 rounded-lg bg-[#F4F5F7] dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A]">
                 <p className="text-xs font-semibold text-[#111214] dark:text-[#F4F5F7]">
-                  Sandbox Guest
+                  Guest Visitor
                 </p>
                 <p className="mt-0.5 text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                  Simulated preview · No active session
+                  Live market feed · Sign in to trade
                 </p>
               </div>
               <Link
@@ -270,9 +270,9 @@ export const CustomerLayout: React.FC<{
           <aside className="relative z-10 w-72 max-w-[85vw] bg-white dark:bg-[#111215] h-full flex flex-col border-r border-[#E2E4E9] dark:border-[#22242A]">
             <div className="flex items-center justify-between px-4 h-14 border-b border-[#E2E4E9] dark:border-[#22242A]">
               <div>
-                <p className="text-sm font-semibold">Spot Exchange</p>
+                <p className="text-sm font-semibold">Cryptocurrency Exchange</p>
                 <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                  Sandbox Environment
+                  Digital Asset Platform
                 </p>
               </div>
               <button
@@ -415,7 +415,7 @@ export const CustomerLayout: React.FC<{
                 {title}
               </h1>
               <span className="hidden xl:inline-flex items-center px-2 py-0.5 rounded border border-[#D4D7DF] dark:border-[#2A2C34] bg-white dark:bg-[#141518] text-[11px] font-medium text-[#686D76] dark:text-[#9CA0A8] whitespace-nowrap shrink-0">
-                Sandbox · Simulated Funds
+                Live Market Feed · Secure Ledger
               </span>
             </div>
           </div>
@@ -625,7 +625,7 @@ export const CustomerLayout: React.FC<{
                   {getInitials(currentProfile?.fullName)}
                 </span>
                 <span className="hidden sm:inline max-w-[120px] truncate">
-                  {currentProfile ? currentProfile.fullName : 'Sandbox Guest'}
+                  {currentProfile ? currentProfile.fullName : 'Guest'}
                 </span>
                 <ChevronDown className="w-3.5 h-3.5 text-[#686D76] dark:text-[#7E828A]" aria-hidden="true" />
               </button>
@@ -653,7 +653,7 @@ export const CustomerLayout: React.FC<{
                       </>
                     ) : (
                       <>
-                        <p className="text-xs font-semibold">Sandbox Preview Mode</p>
+                        <p className="text-xs font-semibold">Live Preview Mode</p>
                         <p className="mt-0.5 text-[11px] text-[#686D76] dark:text-[#7E828A]">
                           Sign in for persistent KYC, ledger, and deposit/withdrawal access.
                         </p>

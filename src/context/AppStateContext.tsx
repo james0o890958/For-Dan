@@ -1414,6 +1414,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const submitSpotOrder = async (input: SpotTradeInput): Promise<ActionResult> => {
     if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
+    if (currentProfile.kycStatus !== 'approved') {
+      return { ok: false, message: 'Approved KYC verification is required before executing trades.' };
+    }
     const pair = tradingPairs.find((p) => p.symbol === input.pairSymbol);
     if (!pair) return { ok: false, message: 'Selected trading pair not found.' };
 

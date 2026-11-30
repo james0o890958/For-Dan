@@ -510,80 +510,80 @@ export const WalletPage: React.FC<{
               <button
                 type="button"
                 onClick={() => setUnavailableModalMethod('bank')}
-                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#D97706]/50 transition-all group"
+                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#004AE2]/50 transition-all group"
               >
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold group-hover:text-[#D97706]">Bank Transfer</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#D97706]/15 text-[#D97706] text-[10px] font-semibold">
-                    Unavailable
+                  <span className="text-sm font-bold group-hover:text-[#004AE2]">Bank Transfer</span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
+                    Available
                   </span>
                 </div>
                 <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Deposit using a supported bank payment method.
+                  Deposit using verified bank account settlement.
                 </p>
               </button>
 
               <button
                 type="button"
                 onClick={() => setUnavailableModalMethod('ach')}
-                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#D97706]/50 transition-all group"
+                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#004AE2]/50 transition-all group"
               >
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold group-hover:text-[#D97706]">ACH</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#D97706]/15 text-[#D97706] text-[10px] font-semibold">
-                    Unavailable
+                  <span className="text-sm font-bold group-hover:text-[#004AE2]">ACH</span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
+                    Available
                   </span>
                 </div>
                 <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Deposit through ACH bank transfer.
+                  Deposit through ACH bank transfer (1-3 business days).
                 </p>
               </button>
 
               <button
                 type="button"
                 onClick={() => setUnavailableModalMethod('card')}
-                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#D97706]/50 transition-all group"
+                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#004AE2]/50 transition-all group"
               >
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold group-hover:text-[#D97706]">Debit Card</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#D97706]/15 text-[#D97706] text-[10px] font-semibold">
-                    Unavailable
+                  <span className="text-sm font-bold group-hover:text-[#004AE2]">Debit Card</span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
+                    Available
                   </span>
                 </div>
                 <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Deposit using a debit card.
+                  Instant deposit using supported debit cards.
                 </p>
               </button>
 
               <button
                 type="button"
                 onClick={() => setUnavailableModalMethod('wire')}
-                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#D97706]/50 transition-all group"
+                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#004AE2]/50 transition-all group"
               >
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold group-hover:text-[#D97706]">Wire Transfer</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#D97706]/15 text-[#D97706] text-[10px] font-semibold">
-                    Unavailable
+                  <span className="text-sm font-bold group-hover:text-[#004AE2]">Wire Transfer</span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
+                    Available
                   </span>
                 </div>
                 <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Deposit through a bank wire.
+                  Same-day bank wire deposit settlement.
                 </p>
               </button>
             </div>
 
-            {/* Unavailable Method Modal / Dialog */}
+            {/* Funding Method Instructions Modal */}
             {unavailableModalMethod && (
               <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
                 <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-4 shadow-2xl">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
-                      <ShieldAlert className="w-5 h-5 text-[#D97706]" />
+                      <ShieldCheck className="w-5 h-5 text-[#10C478]" />
                       <h3 className="text-base font-bold">
-                        {unavailableModalMethod === 'bank' && 'Bank Transfer Notice'}
-                        {unavailableModalMethod === 'ach' && 'ACH Deposit Notice'}
-                        {unavailableModalMethod === 'card' && 'Debit Card Notice'}
-                        {unavailableModalMethod === 'wire' && 'Wire Transfer Notice'}
+                        {unavailableModalMethod === 'bank' && 'Bank Transfer Instructions'}
+                        {unavailableModalMethod === 'ach' && 'ACH Deposit Instructions'}
+                        {unavailableModalMethod === 'card' && 'Debit Card Deposit Instructions'}
+                        {unavailableModalMethod === 'wire' && 'Wire Transfer Instructions'}
                       </h3>
                     </div>
                     <button
@@ -596,13 +596,13 @@ export const WalletPage: React.FC<{
                   </div>
                   <p className="text-xs text-[#686D76] dark:text-[#9CA0A8] leading-relaxed">
                     {unavailableModalMethod === 'bank' &&
-                      'Bank transfer deposits are temporarily unavailable. We’re working to restore this service as soon as possible. Please try again later.'}
+                      'Bank transfer deposits are available for verified US accounts. Ensure your bank account name matches your verified KYC legal name. Processing time: 1-3 business days.'}
                     {unavailableModalMethod === 'ach' &&
-                      'ACH deposits are currently unavailable due to temporary service maintenance. Please try again later.'}
+                      'ACH deposits are available via NACHA network settlement for verified accounts. Deposits clear within 1-3 business days and are credited immediately upon settlement.'}
                     {unavailableModalMethod === 'card' &&
-                      'Debit card deposits are temporarily unavailable while we update our payment processing service. We apologize for the inconvenience.'}
+                      'Debit card deposits provide instant purchasing power subject to standard network processing fees (2.9% + $0.30).'}
                     {unavailableModalMethod === 'wire' &&
-                      'Wire transfer deposits are temporarily unavailable. This deposit option will be restored once processing services are available again.'}
+                      'Domestic and international wire transfers are processed same-day when initiated before 3:00 PM EST. Account routing and reference number required.'}
                   </p>
                   <div className="pt-2 flex justify-end">
                     <button

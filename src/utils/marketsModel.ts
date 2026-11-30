@@ -118,7 +118,7 @@ export function quoteSourceLabelText(source: MarketQuoteSource): string {
     case 'cached':
       return 'Cached Market Data';
     case 'reference':
-      return 'Sandbox Reference Quote';
+      return 'Reference Quote';
     default:
       return 'Feed Offline';
   }
