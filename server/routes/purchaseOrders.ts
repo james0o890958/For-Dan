@@ -25,7 +25,7 @@ import {
   upsertReceivingAddressRecord,
   cancelManualPurchaseOrderRecord,
 } from '../../src/utils/manualPurchaseEngine';
-import { SANDBOX_REFERENCE_MARKETS } from '../../src/utils/overviewModel';
+import { REFERENCE_MARKET_QUOTES } from '../../src/utils/overviewModel';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -501,7 +501,7 @@ function createPgPurchaseOrderStore(storeOptions?: {
       const dbPrice = await readDbPrice();
       if (dbPrice > 0) return dbPrice;
 
-      return SANDBOX_REFERENCE_MARKETS[symbol]?.price ?? 0;
+      return REFERENCE_MARKET_QUOTES[symbol]?.price ?? 0;
     },
 
     async getCustomerAccountStatus(userId: string) {

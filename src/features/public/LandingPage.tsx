@@ -24,7 +24,7 @@ export const LandingPage: React.FC = () => {
       <header className="border-b border-[#E2E4E9] dark:border-[#1E2026] bg-white/90 dark:bg-[#0B0C0E]/90 backdrop-blur-md sticky top-0 z-30">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
           <span className="text-base font-semibold whitespace-nowrap shrink-0">
-            Spot Exchange
+            Cryptocurrency Exchange
           </span>
 
           <nav
@@ -66,10 +66,10 @@ export const LandingPage: React.FC = () => {
         <section className="relative overflow-hidden rounded-2xl border border-[#22242A] bg-gradient-to-br from-[#06183A] via-[#0B2A6B] to-[#081020] text-white p-6 sm:p-10">
           <div className="max-w-2xl space-y-4">
             <p className="text-xs font-medium text-blue-200/90">
-              Digital Asset Spot Exchange · Verified Custody & Ledger Controls
+              Digital Asset Exchange · Verified Custody & Ledger Controls
             </p>
             <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight leading-tight text-balance">
-              Cryptocurrency spot trading with verified blockchain deposits and controlled withdrawals
+              Cryptocurrency trading with verified blockchain deposits and controlled withdrawals
             </h1>
             <p className="text-sm sm:text-base text-blue-100/80 leading-relaxed">
               Open an individual account with segregated available and reserved asset balances, complete identity compliance verification, track on-chain confirmations, and manage spot trades through an immutable ledger.

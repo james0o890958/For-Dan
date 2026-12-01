@@ -8,7 +8,7 @@ import {
 } from './tradingMath';
 import type { Asset, MarketPrice, Profile, WalletBalance } from '../types/domain';
 
-test('spot buy enforces KYC approval and active account status', () => {
+test('spot buy allows unverified KYC on active account and blocks suspended or closed account status', () => {
   const unverified = calculateSpotBuyPreview({
     usdtAmount: 500,
     executionPrice: 65000,
@@ -21,8 +21,7 @@ test('spot buy enforces KYC approval and active account status', () => {
     pairEnabled: true,
     assetEnabled: true,
   });
-  assert.equal(unverified.valid, false);
-  assert.match(unverified.error ?? '', /KYC/i);
+  assert.equal(unverified.valid, true);
 
   const suspended = calculateSpotBuyPreview({
     usdtAmount: 500,

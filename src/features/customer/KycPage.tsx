@@ -23,7 +23,7 @@ export const KycPage: React.FC = () => {
       <CustomerLayout title="KYC Verification">
         <EmptyState
           title="Sign in to submit KYC"
-          description="Identity verification and sanctions screening are required before cryptocurrency deposits, trading, or withdrawals."
+          description="Identity verification and sanctions screening are required before submitting withdrawals."
           action={
             <Link
               to="/login"
@@ -43,7 +43,7 @@ export const KycPage: React.FC = () => {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!fullName.trim() || !country.trim() || !documentNumber.trim() || !dateOfBirth.trim() || !residentialAddress.trim()) {
-      setFeedback({ ok: false, message: 'Please complete all required identity and address fields.' } as any);
+      setFeedback({ ok: false, text: 'Please complete all required identity and address fields.' });
       return;
     }
     const res = submitKyc({
@@ -68,7 +68,7 @@ export const KycPage: React.FC = () => {
             <KycStatusLabel status={currentProfile.kycStatus} />
           </div>
           <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-            Identity verification, sanctions screening, and US regulatory compliance are required prior to issuing custody deposit addresses, executing trades, or requesting withdrawals.
+            Identity verification, sanctions screening, and compliance review are required before submitting withdrawals. Active accounts can access deposits and purchase orders without waiting for KYC approval.
           </p>
 
           {currentProfile.kycStatus === 'rejected' && currentUserKyc?.rejectionReason && (

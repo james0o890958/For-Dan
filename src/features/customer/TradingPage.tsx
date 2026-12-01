@@ -12,7 +12,7 @@ import { TradeHistoryPanel } from '../../components/ui/TradeHistoryPanel';
 import { useAppState } from '../../context/AppStateContext';
 import type { TradeSide } from '../../types/domain';
 import { calculateManualPurchaseQuote } from '../../utils/manualPurchaseEngine';
-import { SANDBOX_REFERENCE_MARKETS } from '../../utils/overviewModel';
+import { REFERENCE_MARKET_QUOTES } from '../../utils/overviewModel';
 import {
   computeAllocationShortcut,
   evaluateTradingOrder,
@@ -121,7 +121,7 @@ export const TradingPage: React.FC = () => {
     ? marketPrices.find((m) => m.symbol === activePair.symbol)
     : undefined;
 
-  const refQuote = activePair ? SANDBOX_REFERENCE_MARKETS[activePair.symbol] : undefined;
+  const refQuote = activePair ? REFERENCE_MARKET_QUOTES[activePair.symbol] : undefined;
   const hasLiveMarketQuote = Boolean(activeMarket && activeMarket.price > 0);
   const effectiveMarketPrice = hasLiveMarketQuote
     ? activeMarket!.price
@@ -409,7 +409,7 @@ export const TradingPage: React.FC = () => {
 
   const handleConfirmManualPurchase = async () => {
     if (!currentProfile) {
-      setFeedback({ ok: false, text: 'Sign in with a KYC-approved account to create a purchase order.' });
+      setFeedback({ ok: false, text: 'Sign in to create a purchase order.' });
       setPreviewOpen(false);
       return;
     }

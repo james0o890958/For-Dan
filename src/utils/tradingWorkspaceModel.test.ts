@@ -4,8 +4,6 @@ import { INITIAL_ASSETS, INITIAL_TRADING_PAIRS } from '../data/exchangeSeed';
 import {
   applyPercentageShortcut,
   buildOrderPreviewSummary,
-  buildSimulatedOrderBookFallback,
-  buildSimulatedTradesFallback,
   filterWorkspacePairs,
   getPairPrecision,
   resolveTradingBalances,
@@ -17,7 +15,7 @@ import { INITIAL_MARKET_PRICES } from '../data/exchangeSeed';
 const btcPair = INITIAL_TRADING_PAIRS[0];
 const trxPair = INITIAL_TRADING_PAIRS.find((p) => p.symbol === 'TRX/USDT')!;
 
-test('resolveTradingBalances falls back cleanly to sandbox balances for empty accounts across all pairs', () => {
+test('resolveTradingBalances returns zero balances for empty accounts and real balances when funded', () => {
   const rows = resolveMarketsCatalogRows({
     marketPrices: INITIAL_MARKET_PRICES,
     assets: INITIAL_ASSETS,
@@ -26,7 +24,7 @@ test('resolveTradingBalances falls back cleanly to sandbox balances for empty ac
     categoryFilter: 'all',
   });
 
-  const btcBalances = resolveTradingBalances({
+  const emptyBalances = resolveTradingBalances({
     userBalances: [],
     baseAsset: 'BTC',
     quoteAsset: 'USDT',
@@ -34,19 +32,23 @@ test('resolveTradingBalances falls back cleanly to sandbox balances for empty ac
     marketRows: rows,
   });
 
-  assert.equal(btcBalances.balanceSource, 'sandbox');
-  assert.equal(btcBalances.quoteAvailable, 12450);
-  assert.equal(btcBalances.baseAvailable, 0.215);
+  assert.equal(emptyBalances.balanceSource, 'account');
+  assert.equal(emptyBalances.quoteAvailable, 0);
+  assert.equal(emptyBalances.baseAvailable, 0);
 
-  const trxBalances = resolveTradingBalances({
-    userBalances: [],
+  const fundedBalances = resolveTradingBalances({
+    userBalances: [
+      { id: 'b1', userId: 'u1', assetSymbol: 'USDT', available: 12450, reserved: 0, updatedAt: '' },
+      { id: 'b2', userId: 'u1', assetSymbol: 'TRX', available: 500, reserved: 0, updatedAt: '' },
+    ],
     baseAsset: 'TRX',
     quoteAsset: 'USDT',
     assets: INITIAL_ASSETS,
     marketRows: rows,
   });
-  assert.equal(trxBalances.balanceSource, 'sandbox');
-  assert.ok(trxBalances.baseAvailable > 0);
+  assert.equal(fundedBalances.balanceSource, 'account');
+  assert.equal(fundedBalances.quoteAvailable, 12450);
+  assert.equal(fundedBalances.baseAvailable, 500);
 });
 
 test('percentage shortcuts produce precision-valid Buy and Sell inputs that never exceed available balance', () => {
@@ -75,7 +77,7 @@ test('percentage shortcuts produce precision-valid Buy and Sell inputs that neve
     totalRaw: buy100.totalInput,
     availableQuote: 12450,
     availableBase: 0.215,
-    balanceSource: 'sandbox',
+    balanceSource: 'account',
     precision,
   });
 
@@ -106,7 +108,7 @@ test('percentage shortcuts produce precision-valid Buy and Sell inputs that neve
     totalRaw: sell50.totalInput,
     availableQuote: 12450,
     availableBase: 0.215,
-    balanceSource: 'sandbox',
+    balanceSource: 'account',
     precision,
   });
 
@@ -132,7 +134,7 @@ test('validateWorkspaceOrder validates Limit, Market, Stop-Limit, precision, min
     totalRaw: '6450',
     availableQuote: 12450,
     availableBase: 0.215,
-    balanceSource: 'sandbox',
+    balanceSource: 'account',
     precision,
   });
   assert.equal(missingStop.valid, false);
@@ -153,7 +155,7 @@ test('validateWorkspaceOrder validates Limit, Market, Stop-Limit, precision, min
     totalRaw: '6400',
     availableQuote: 12450,
     availableBase: 0.215,
-    balanceSource: 'sandbox',
+    balanceSource: 'account',
     precision,
   });
   assert.equal(badPrecision.valid, false);
@@ -174,7 +176,7 @@ test('validateWorkspaceOrder validates Limit, Market, Stop-Limit, precision, min
     totalRaw: '6.4',
     availableQuote: 12450,
     availableBase: 0.215,
-    balanceSource: 'sandbox',
+    balanceSource: 'account',
     precision,
   });
   assert.equal(belowMin.valid, false);
@@ -195,25 +197,25 @@ test('validateWorkspaceOrder validates Limit, Market, Stop-Limit, precision, min
     totalRaw: '6360',
     availableQuote: 12450,
     availableBase: 0.215,
-    balanceSource: 'sandbox',
+    balanceSource: 'account',
     precision,
   });
   assert.equal(validStopLimit.valid, true);
   assert.ok(validStopLimit.warnings.some((w) => /trigger immediately/i.test(w)));
-  assert.ok(validStopLimit.warnings.some((w) => /sandbox reference/i.test(w)));
+  assert.ok(validStopLimit.warnings.some((w) => /offline reference quotes/i.test(w)));
 
   const preview = buildOrderPreviewSummary({
     pair: btcPair,
     side: 'buy',
     orderType: 'stop_limit',
     validation: validStopLimit,
-    balanceSource: 'sandbox',
+    balanceSource: 'account',
     quoteSource: 'reference',
     precision,
   });
   assert.equal(preview.orderTypeLabel, 'Stop-Limit');
   assert.ok(preview.stopPriceFormatted);
-  assert.match(preview.sandboxExecutionNotice, /Sandbox Preview Only/i);
+  assert.match(preview.executionNotice, /active liquidity venue connection/i);
 });
 
 test('filterWorkspacePairs searches by symbol or asset name and respects precision on low-priced pairs', () => {
@@ -232,22 +234,4 @@ test('filterWorkspacePairs searches by symbol or asset name and respects precisi
   const trxPrecision = getPairPrecision(0.2418, trxPair.baseAsset === 'TRX' ? 6 : 8);
   assert.equal(trxPrecision.priceDecimals, 6);
   assert.equal(trxPrecision.qtyDecimals, 1);
-});
-
-test('simulated order book and trades fallbacks generate deterministic reference ladders when upstream is offline', () => {
-  const depth = buildSimulatedOrderBookFallback({
-    symbol: 'ETH/USDT',
-    referencePrice: 3400,
-    tickSize: 0.5,
-  });
-  assert.equal(depth.bids.length, 12);
-  assert.equal(depth.asks.length, 12);
-  assert.ok(depth.asks[0][0] > depth.bids[0][0]);
-
-  const trades = buildSimulatedTradesFallback({
-    symbol: 'ETH/USDT',
-    referencePrice: 3400,
-  });
-  assert.equal(trades.length, 16);
-  assert.ok(trades.every((t) => t.price > 0 && t.quantity > 0));
 });

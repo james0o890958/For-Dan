@@ -109,7 +109,7 @@ export const PortfolioPage: React.FC = () => {
             </>
           ) : (
             <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-              Your account currently holds 0.00 available and 0.00 reserved balances. Complete KYC verification and deposit supported assets to fund your wallet.
+              Your account currently holds 0.00 available and 0.00 reserved balances. Deposit supported assets or buy crypto to fund your wallet.
             </p>
           )}
         </section>

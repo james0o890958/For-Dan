@@ -467,9 +467,8 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
 
           const profileRes = await client.query<{
             account_status: AccountStatus;
-            kyc_status: KycStatus;
           }>(
-            `SELECT account_status, kyc_status
+            `SELECT account_status
              FROM public.profiles
              WHERE id = $1
              FOR KEY SHARE`,
@@ -481,13 +480,6 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
               status: 403,
               code: 'ACCOUNT_INACTIVE',
               message: `Account is ${profile?.account_status ?? 'inactive'}. Deposits are disabled.`,
-            } as const;
-          }
-          if (profile.kyc_status !== 'approved') {
-            return {
-              status: 400,
-              code: 'KYC_REQUIRED',
-              message: 'Approved KYC verification is required before submitting deposits.',
             } as const;
           }
 

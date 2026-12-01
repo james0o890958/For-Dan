@@ -9,10 +9,9 @@ import {
   formatQuantityDisplay,
   generatePortfolioSeries,
   resolveMarketOverviewRows,
-  SANDBOX_BALANCES,
 } from './overviewModel';
 
-test('buildPortfolioOverviewModel defaults to sandbox simulation when user has zero live balances', () => {
+test('buildPortfolioOverviewModel renders zero balances cleanly when user has zero account balances', () => {
   const model = buildPortfolioOverviewModel({
     userBalances: [],
     marketPrices: INITIAL_MARKET_PRICES,
@@ -20,19 +19,16 @@ test('buildPortfolioOverviewModel defaults to sandbox simulation when user has z
     timeframe: '7D',
   });
 
-  assert.equal(model.dataMode, 'sandbox');
-  assert.equal(model.usingSimulatedBalances, true);
   assert.equal(model.hasLiveBalances, false);
-  assert.ok(model.totalValueUsdt > 40000);
-  assert.equal(
-    Math.round((model.availableBalanceUsdt + model.lockedBalanceUsdt) * 100),
-    Math.round(model.totalValueUsdt * 100)
-  );
-  assert.equal(model.allocations.length, SANDBOX_BALANCES.length);
+  assert.equal(model.totalValueUsdt, 0);
+  assert.equal(model.availableBalanceUsdt, 0);
+  assert.equal(model.lockedBalanceUsdt, 0);
+  assert.equal(model.allocations.length, 0);
   assert.equal(model.chartPoints.length, 14);
+  assert.ok(model.chartPoints.every((p) => p.valueUsdt === 0));
 });
 
-test('buildPortfolioOverviewModel uses real ledger balances when present and mode is live', () => {
+test('buildPortfolioOverviewModel computes portfolio valuation from account balances', () => {
   const livePrices = INITIAL_MARKET_PRICES.map((m) =>
     m.symbol === 'BTC/USDT' ? { ...m, price: 100000, change24hPct: 4.5, dataStatus: 'live' as const } : m
   );
@@ -44,28 +40,23 @@ test('buildPortfolioOverviewModel uses real ledger balances when present and mod
     ],
     marketPrices: livePrices,
     assets: INITIAL_ASSETS,
-    preferredMode: 'live',
     timeframe: '24H',
   });
 
-  assert.equal(model.dataMode, 'live');
-  assert.equal(model.usingSimulatedBalances, false);
   assert.equal(model.hasLiveBalances, true);
   assert.equal(model.totalValueUsdt, 53000);
   assert.equal(model.availableBalanceUsdt, 52500);
   assert.equal(model.lockedBalanceUsdt, 500);
 });
 
-test('buildPortfolioOverviewModel renders zero chart cleanly when live mode is forced on empty account', () => {
+test('buildPortfolioOverviewModel renders zero chart cleanly for empty 30D account', () => {
   const model = buildPortfolioOverviewModel({
     userBalances: [],
     marketPrices: INITIAL_MARKET_PRICES,
     assets: INITIAL_ASSETS,
-    preferredMode: 'live',
     timeframe: '30D',
   });
 
-  assert.equal(model.dataMode, 'live');
   assert.equal(model.totalValueUsdt, 0);
   assert.equal(model.periodDeltaUsdt, 0);
   assert.equal(model.periodDeltaPct, 0);
@@ -113,7 +104,7 @@ test('resolveMarketOverviewRows marks reference quotes honestly when feed is off
   assert.equal(btcRow.price, 95000);
 });
 
-test('buildRecentActivityRows returns clearly flagged sandbox sample data when live records are empty', () => {
+test('buildRecentActivityRows returns empty rows when account records are empty and filters real records accurately', () => {
   const emptyResult = buildRecentActivityRows({
     deposits: [],
     withdrawals: [],
@@ -121,18 +112,61 @@ test('buildRecentActivityRows returns clearly flagged sandbox sample data when l
     ledgerTransactions: [],
     filter: 'all',
   });
-  assert.equal(emptyResult.isSandboxSample, true);
-  assert.ok(emptyResult.rows.length >= 4);
-  assert.ok(emptyResult.rows.every((r) => r.isSandboxSample));
+  assert.equal(emptyResult.rows.length, 0);
 
-  const depositFilter = buildRecentActivityRows({
-    deposits: [],
+  const realResult = buildRecentActivityRows({
+    deposits: [
+      {
+        id: 'd1',
+        userId: 'u1',
+        assetSymbol: 'USDT',
+        networkCode: 'TRC-20',
+        depositAddress: 'TAddr1',
+        memoOrTag: null,
+        fromAddress: null,
+        amount: 250,
+        txHash: '0xdep1234567890abcdef',
+        confirmations: 20,
+        requiredConfirmations: 20,
+        addressVerified: true,
+        networkVerified: true,
+        amountVerified: true,
+        duplicateChecked: true,
+        kytStatus: 'passed',
+        kytRiskScore: 0,
+        status: 'CREDITED',
+        adminNote: null,
+        reviewedBy: null,
+        reviewedAt: null,
+        creditedTxId: 'ltx-1',
+        createdAt: '2026-11-23T01:00:00Z',
+        updatedAt: '2026-11-23T01:05:00Z',
+      },
+    ],
     withdrawals: [],
-    trades: [],
+    trades: [
+      {
+        id: 't1',
+        orderId: 'o1',
+        userId: 'u1',
+        pairSymbol: 'BTC/USDT',
+        side: 'buy',
+        baseAsset: 'BTC',
+        quoteAsset: 'USDT',
+        baseQuantity: 0.01,
+        executedPrice: 90000,
+        quoteAmount: 900,
+        feeUsdt: 0.9,
+        totalUsdt: 900,
+        venueTradeId: 'vt1',
+        createdAt: '2026-11-23T02:00:00Z',
+      },
+    ],
     ledgerTransactions: [],
     filter: 'deposit',
   });
-  assert.ok(depositFilter.rows.every((r) => r.category === 'deposit'));
+  assert.equal(realResult.rows.length, 1);
+  assert.equal(realResult.rows[0].category, 'deposit');
 });
 
 test('buildGlobalSearchMatches finds markets and workspace routes', () => {

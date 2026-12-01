@@ -166,7 +166,7 @@ export const MarketsPage: React.FC = () => {
             )}
             {usingReferenceFeed && (
               <span className="hidden sm:inline text-[11px] text-[#D97706]">
-                · Sandbox Reference Quotes
+                · Reference Quotes
               </span>
             )}
           </div>
@@ -193,12 +193,12 @@ export const MarketsPage: React.FC = () => {
               <span className="font-semibold text-[#D97706]">
                 {usingOnlyLiveOrCached
                   ? 'Market Feed Cached'
-                  : 'Market Feed Offline · Sandbox Reference Quotes'}
+                  : 'Market Feed Offline · Reference Quotes'}
               </span>
               {' · '}
               <span>
                 {marketFeedError
-                  ? `${marketFeedError} Displaying sandbox reference quotes cleanly marked Ref; real spot execution remains gated.`
+                  ? `${marketFeedError} Displaying offline reference quotes marked Ref.`
                   : 'Showing reference quotes where live venue ticks are unavailable.'}
               </span>
             </div>
@@ -225,7 +225,7 @@ export const MarketsPage: React.FC = () => {
                 ? `${highlights.liveCount} live stream`
                 : highlights.cachedCount > 0
                   ? `${highlights.cachedCount} cached feed`
-                  : `${highlights.referenceCount} sandbox reference`}
+                  : `${highlights.referenceCount} reference quotes`}
               {' · '}
               {watchlist.length} watchlisted
             </p>
@@ -391,7 +391,7 @@ export const MarketsPage: React.FC = () => {
                     ? marketFeedIsCached
                       ? 'Cached Exchange Feed'
                       : 'Live Exchange Feed'
-                    : 'Sandbox Reference Quotes'}
+                    : 'Reference Quotes'}
                 </strong>
                 {' · '}Synced {new Date(marketSettings.lastSyncedAt).toLocaleTimeString()}
               </span>

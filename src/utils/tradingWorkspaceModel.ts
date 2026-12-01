@@ -2,7 +2,6 @@ import type {
   AccountStatus,
   Asset,
   KycStatus,
-  PublicMarketTrade,
   TradeSide,
   TradingPair,
   WalletBalance,
@@ -10,7 +9,6 @@ import type {
 import {
   formatMarketPriceDisplay,
   formatQuantityDisplay,
-  SANDBOX_BALANCES,
   type MarketOverviewRow,
   type MarketQuoteSource,
 } from './overviewModel';
@@ -37,7 +35,7 @@ export interface TradingBalanceSummaryRow {
 }
 
 export interface WorkspaceBalanceState {
-  balanceSource: 'account' | 'sandbox';
+  balanceSource: 'account';
   baseAvailable: number;
   baseReserved: number;
   quoteAvailable: number;
@@ -73,14 +71,8 @@ export interface OrderPreviewSummary {
   balanceSourceLabel: string;
   priceSourceLabel: string;
   warnings: string[];
-  sandboxExecutionNotice: string;
+  executionNotice: string;
 }
-
-const SANDBOX_TRADING_EXTRA_HOLDINGS: Record<string, { available: number; reserved: number }> = {
-  LTC: { available: 18.5, reserved: 0 },
-  BCH: { available: 3.25, reserved: 0 },
-  TRX: { available: 6500, reserved: 0 },
-};
 
 export function getPairPrecision(
   referencePrice: number,
@@ -142,8 +134,7 @@ export function resolveTradingBalances(params: {
   marketRows: MarketOverviewRow[];
 }): WorkspaceBalanceState {
   const { userBalances, baseAsset, quoteAsset, assets, marketRows } = params;
-  const hasRealBalances = userBalances.some((b) => b.available > 0 || b.reserved > 0);
-  const balanceSource: 'account' | 'sandbox' = hasRealBalances ? 'account' : 'sandbox';
+  const balanceSource = 'account' as const;
 
   const priceByAsset = new Map<string, number>();
   priceByAsset.set('USDT', 1);
@@ -153,19 +144,8 @@ export function resolveTradingBalances(params: {
 
   const rawBySymbol = new Map<string, { available: number; reserved: number }>();
 
-  if (balanceSource === 'account') {
-    for (const b of userBalances) {
-      rawBySymbol.set(b.assetSymbol, { available: b.available, reserved: b.reserved });
-    }
-  } else {
-    for (const sb of SANDBOX_BALANCES) {
-      rawBySymbol.set(sb.assetSymbol, { available: sb.available, reserved: sb.reserved });
-    }
-    for (const [sym, extra] of Object.entries(SANDBOX_TRADING_EXTRA_HOLDINGS)) {
-      if (!rawBySymbol.has(sym)) {
-        rawBySymbol.set(sym, extra);
-      }
-    }
+  for (const b of userBalances) {
+    rawBySymbol.set(b.assetSymbol, { available: b.available, reserved: b.reserved });
   }
 
   const allAssetBalances: TradingBalanceSummaryRow[] = assets
@@ -271,7 +251,7 @@ export function validateWorkspaceOrder(params: {
   totalRaw: string;
   availableQuote: number;
   availableBase: number;
-  balanceSource: 'account' | 'sandbox';
+  balanceSource: 'account';
   precision: PairPrecisionSpec;
   accountStatus?: AccountStatus;
   kycStatus?: KycStatus;
@@ -290,7 +270,6 @@ export function validateWorkspaceOrder(params: {
     totalRaw,
     availableQuote,
     availableBase,
-    balanceSource,
     precision,
     accountStatus,
     kycStatus,
@@ -300,19 +279,15 @@ export function validateWorkspaceOrder(params: {
 
   if (quoteSource === 'reference') {
     warnings.push(
-      'Pricing currently reflects sandbox reference quotes while the live exchange feed is offline.'
+      'Pricing currently reflects offline reference quotes while the live exchange feed is unavailable.'
     );
   } else if (quoteSource === 'cached') {
     warnings.push('Market quote reflects a recently cached snapshot.');
   }
 
-  if (balanceSource === 'sandbox') {
+  if (side === 'sell' && kycStatus && kycStatus !== 'approved') {
     warnings.push(
-      'Using non-persistent sandbox balances. Live execution and ledger settlement are not yet active.'
-    );
-  } else if (kycStatus && kycStatus !== 'approved') {
-    warnings.push(
-      'Real account KYC is pending/unverified; live execution remains gated even though preview validation runs in sandbox.'
+      'Approved KYC verification is required before selling assets.'
     );
   }
 
@@ -330,7 +305,7 @@ export function validateWorkspaceOrder(params: {
     estimatedReceiveAsset: side === 'buy' ? pair.baseAsset : pair.quoteAsset,
   });
 
-  if (balanceSource === 'account' && accountStatus && accountStatus !== 'active') {
+  if (accountStatus && accountStatus !== 'active') {
     return fail(
       accountStatus === 'closed'
         ? 'Account is closed. Trading actions are disabled.'
@@ -493,11 +468,11 @@ export function buildOrderPreviewSummary(params: {
   side: TradeSide;
   orderType: WorkspaceOrderType;
   validation: WorkspaceOrderValidationResult;
-  balanceSource: 'account' | 'sandbox';
+  balanceSource: 'account';
   quoteSource: MarketQuoteSource;
   precision: PairPrecisionSpec;
 }): OrderPreviewSummary {
-  const { pair, side, orderType, validation, balanceSource, quoteSource, precision } = params;
+  const { pair, side, orderType, validation, quoteSource, precision } = params;
 
   const orderTypeLabel =
     orderType === 'limit' ? 'Limit' : orderType === 'market' ? 'Market' : 'Stop-Limit';
@@ -508,7 +483,7 @@ export function buildOrderPreviewSummary(params: {
       : quoteSource === 'cached'
         ? 'Cached Market Snapshot'
         : quoteSource === 'reference'
-          ? 'Sandbox Reference Quote'
+          ? 'Reference Quote'
           : 'Feed Unavailable';
 
   return {
@@ -531,11 +506,11 @@ export function buildOrderPreviewSummary(params: {
       validation.estimatedReceiveAsset === pair.baseAsset
         ? `${formatQuantityDisplay(validation.estimatedReceiveAmount, precision.qtyDecimals)} ${pair.baseAsset}`
         : `${formatUsdt(validation.estimatedReceiveAmount)} ${pair.quoteAsset}`,
-    balanceSourceLabel: balanceSource === 'sandbox' ? 'Sandbox Simulation Balance' : 'Account Ledger Balance',
+    balanceSourceLabel: 'Account Ledger Balance',
     priceSourceLabel: quoteLabel,
     warnings: validation.warnings,
-    sandboxExecutionNotice:
-      'Sandbox Preview Only — Order matching, balance debits, and persistent ledger settlement are disabled in Phase 2.2.',
+    executionNotice:
+      'Order matching requires an active liquidity venue connection; unrouted orders will not debit account balances.',
   };
 }
 
@@ -554,99 +529,4 @@ export function filterWorkspacePairs(
       row.name.toLowerCase().includes(q)
     );
   });
-}
-
-export function buildSimulatedOrderBookFallback(params: {
-  symbol: string;
-  referencePrice: number;
-  tickSize: number;
-  levelsPerSide?: number;
-}): { bids: Array<[number, number]>; asks: Array<[number, number]>; updatedAt: string } {
-  const { symbol, referencePrice, tickSize, levelsPerSide = 12 } = params;
-  if (!Number.isFinite(referencePrice) || referencePrice <= 0) {
-    return { bids: [], asks: [], updatedAt: new Date().toISOString() };
-  }
-
-  let seed = 0;
-  for (let i = 0; i < symbol.length; i++) {
-    seed = (seed * 33 + symbol.charCodeAt(i)) % 991;
-  }
-
-  const safeTick = tickSize > 0 ? tickSize : referencePrice >= 100 ? 0.5 : 0.01;
-  const baseQtyScale =
-    referencePrice >= 10000
-      ? 0.25
-      : referencePrice >= 1000
-        ? 2.4
-        : referencePrice >= 50
-          ? 24
-          : referencePrice >= 1
-            ? 850
-            : 4500;
-
-  const bids: Array<[number, number]> = [];
-  const asks: Array<[number, number]> = [];
-
-  for (let i = 1; i <= levelsPerSide; i++) {
-    const stepOffset = i * Math.max(safeTick, referencePrice * 0.00035);
-    const askPrice = roundAmount(referencePrice + stepOffset, 6);
-    const bidPrice = roundAmount(Math.max(0.000001, referencePrice - stepOffset), 6);
-    const askMult = 0.45 + ((i * 7 + seed) % 19) * 0.14;
-    const bidMult = 0.45 + ((i * 11 + seed) % 17) * 0.15;
-
-    asks.push([askPrice, roundAmount(baseQtyScale * askMult, 5)]);
-    bids.push([bidPrice, roundAmount(baseQtyScale * bidMult, 5)]);
-  }
-
-  return {
-    bids,
-    asks,
-    updatedAt: new Date(Date.UTC(2026, 10, 23, 12, 0, 0)).toISOString(),
-  };
-}
-
-export function buildSimulatedTradesFallback(params: {
-  symbol: string;
-  referencePrice: number;
-  count?: number;
-  nowMs?: number;
-}): PublicMarketTrade[] {
-  const { symbol, referencePrice, count = 16, nowMs = Date.UTC(2026, 10, 23, 12, 0, 0) } = params;
-  if (!Number.isFinite(referencePrice) || referencePrice <= 0) return [];
-
-  let seed = 0;
-  for (let i = 0; i < symbol.length; i++) {
-    seed = (seed * 31 + symbol.charCodeAt(i)) % 977;
-  }
-
-  const baseQty =
-    referencePrice >= 10000
-      ? 0.08
-      : referencePrice >= 1000
-        ? 0.65
-        : referencePrice >= 50
-          ? 6.2
-          : referencePrice >= 1
-            ? 220
-            : 1400;
-
-  const trades: PublicMarketTrade[] = [];
-  for (let i = 0; i < count; i++) {
-    const wave = (((i * 13 + seed) % 15) - 7) * 0.0003;
-    const price = roundAmount(referencePrice * (1 + wave), 6);
-    const qty = roundAmount(baseQty * (0.25 + ((i * 5 + seed) % 12) * 0.12), 5);
-    const quoteAmount = roundAmount(price * qty, 2);
-    const side: TradeSide = (i + seed) % 2 === 0 ? 'buy' : 'sell';
-
-    trades.push({
-      id: `sim-trade-${symbol}-${i}`,
-      symbol,
-      price,
-      quantity: qty,
-      quoteAmount,
-      side,
-      timestamp: new Date(nowMs - i * 19000).toISOString(),
-    });
-  }
-  return trades;
 }

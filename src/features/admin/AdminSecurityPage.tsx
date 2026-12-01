@@ -122,7 +122,7 @@ export const AdminSecurityPage: React.FC = () => {
                         : 'bg-[#D97706]/15 text-[#D97706]'
                     }`}
                   >
-                    {providerStatus?.configured ? 'Active (API Configured)' : 'Sandbox / Unconfigured'}
+                    {providerStatus?.configured ? 'Active (API Configured)' : 'Unconfigured'}
                   </span>
                 </div>
                 <p className="text-xs text-[#686D76] dark:text-[#7E828A]">

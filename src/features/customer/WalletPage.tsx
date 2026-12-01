@@ -162,11 +162,11 @@ export const WalletPage: React.FC<{
     return (
       <CustomerLayout
         title={pageTitle}
-        subtitle="Sandbox environment · Authenticate to inspect custody vaults and segregated account balances"
+        subtitle="Authenticate to inspect custody vaults and segregated account balances"
       >
         <EmptyState
           title={`Sign in to access ${pageTitle}`}
-          description="Live custody deposit addresses and wallet management require an authenticated account and approved KYC. No real blockchain operations execute in sandbox preview."
+          description="Deposit addresses and wallet management require an authenticated account."
           action={
             <div className="flex flex-wrap items-center justify-center gap-3">
               <Link
@@ -621,18 +621,9 @@ export const WalletPage: React.FC<{
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-base font-semibold">Cryptocurrency Deposit</h2>
                 <span className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Sandbox Custody Vault Provisioning
+                  Custody Vault Provisioning
                 </span>
               </div>
-
-              {currentProfile.kycStatus !== 'approved' && (
-                <div className="p-4 rounded-xl bg-[#D97706]/10 border border-[#D97706]/40 text-xs flex items-center justify-between gap-2">
-                  <span>Approved KYC verification is required before generating deposit addresses.</span>
-                  <Link to="/kyc" className="font-semibold text-[#004AE2] dark:text-[#60A5FA]">
-                    Complete KYC
-                  </Link>
-                </div>
-              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -772,14 +763,13 @@ export const WalletPage: React.FC<{
               ) : (
                 <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-5 space-y-3">
                   <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                    Deposit addresses are provisioned per customer directly from the custody vault provider. No actual mainnet address issuance or blockchain monitoring occurs in this sandbox preview.
+                    Deposit addresses are assigned per customer by custody operations. Request an assignment or contact an administrator if your address is not yet listed.
                   </p>
                   <button
                     type="button"
                     disabled={
                       depLoading ||
-                      currentProfile.kycStatus !== 'approved' ||
-                      currentProfile.accountStatus === 'suspended' ||
+                      currentProfile.accountStatus !== 'active' ||
                       !activeDepNetwork?.isDepositEnabled
                     }
                     onClick={handleRequestDepositAddress}
@@ -852,7 +842,7 @@ export const WalletPage: React.FC<{
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-base font-semibold">Cryptocurrency Withdrawal</h2>
                 <span className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Rate-Limited Sandbox Service
+                  Service Unavailable
                 </span>
               </div>
 
@@ -867,7 +857,7 @@ export const WalletPage: React.FC<{
                     Withdrawal not available at the moment try again later or contact support if this persists.
                   </p>
                   <p className="text-[#686D76] dark:text-[#7E828A]">
-                    Live outgoing blockchain settlements and automatic custody debits are temporarily disabled during Phase 2.3 sandbox maintenance. No asset movements or ledger debits execute.
+                    Outgoing blockchain settlements and automatic custody debits are temporarily unavailable. No asset movements or ledger debits execute.
                   </p>
                 </div>
               </div>
@@ -895,10 +885,9 @@ export const WalletPage: React.FC<{
 
               <button
                 type="button"
-                onClick={() => {
-                  alert('Withdrawal not available at the moment try again later or contact support if this persists.');
-                }}
-                className="w-full sm:w-auto px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
+                disabled
+                aria-disabled="true"
+                className="w-full sm:w-auto px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold opacity-50 cursor-not-allowed"
               >
                 Request Withdrawal
               </button>

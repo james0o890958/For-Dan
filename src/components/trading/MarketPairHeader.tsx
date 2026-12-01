@@ -5,7 +5,7 @@ import type { Asset, MarketDataStatus, MarketPrice, TradingPair } from '../../ty
 import { formatCompactVolume, quoteSourceLabelText } from '../../utils/marketsModel';
 import {
   formatMarketPriceDisplay,
-  SANDBOX_REFERENCE_MARKETS,
+  REFERENCE_MARKET_QUOTES,
   type MarketQuoteSource,
 } from '../../utils/overviewModel';
 import { formatUsdt, roundAmount } from '../../utils/tradingMath';
@@ -87,7 +87,7 @@ export const MarketPairHeader: React.FC<MarketPairHeaderProps> = ({
     [pairs, marketPrices, assets, watchlist, pairQuery, watchlistOnly]
   );
 
-  const refQuote = SANDBOX_REFERENCE_MARKETS[activePair.symbol];
+  const refQuote = REFERENCE_MARKET_QUOTES[activePair.symbol];
   const hasLivePrice = providerStatus !== 'unavailable' && activeMarket.price > 0;
   const quoteSource: MarketQuoteSource = hasLivePrice
     ? marketFeedIsCached || providerStatus === 'delayed' || activeMarket.dataStatus === 'delayed'

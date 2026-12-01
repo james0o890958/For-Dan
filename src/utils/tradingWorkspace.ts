@@ -14,7 +14,7 @@ import {
   formatUsdt,
   roundAmount,
 } from './tradingMath';
-import { SANDBOX_REFERENCE_MARKETS } from './overviewModel';
+import { REFERENCE_MARKET_QUOTES } from './overviewModel';
 
 export type OrderEntryType = 'limit' | 'market' | 'stop_limit';
 
@@ -261,7 +261,7 @@ export function evaluateTradingOrder(params: {
   }
 
   if (!isAuthenticated) {
-    blockingErrors.push('Sign in with a verified customer account to submit spot orders.');
+    blockingErrors.push('Sign in to submit orders.');
   } else {
     if (accountStatus !== 'active') {
       blockingErrors.push(
@@ -270,8 +270,8 @@ export function evaluateTradingOrder(params: {
           : 'Account is suspended. Trading is disabled.'
       );
     }
-    if (kycStatus !== 'approved') {
-      blockingErrors.push('Approved KYC verification is required before trading.');
+    if (side === 'sell' && kycStatus !== 'approved') {
+      blockingErrors.push('Approved KYC verification is required before selling assets.');
     }
   }
 
@@ -283,7 +283,7 @@ export function evaluateTradingOrder(params: {
 
   if (orderType === 'stop_limit') {
     blockingErrors.push(
-      'Stop-limit conditional trigger engine is not active in sandbox (preview only).'
+      'Stop-limit conditional trigger matching is currently unavailable.'
     );
   }
 
@@ -336,20 +336,20 @@ export function evaluateTradingOrder(params: {
   }
 
   const warnings: string[] = [
-    'Sandbox workspace: spot order previews and failed venue routing do not settle real funds or mainnet trades.',
+    'Order execution requires an active connected liquidity venue; unrouted orders do not debit balances.',
   ];
   if (usingReferenceFallback) {
     warnings.push(
-      `Live feed offline: displaying non-executable sandbox reference price (${formatCryptoPrice(referencePrice)} USDT).`
+      `Live feed offline: displaying non-executable reference price (${formatCryptoPrice(referencePrice)} USDT).`
     );
   }
   if (orderType === 'stop_limit') {
     warnings.push(
-      'Stop-Limit interface is preview-only; conditional stop triggers require Phase D OMS execution.'
+      'Stop-Limit conditional trigger matching is currently unavailable.'
     );
   } else {
     warnings.push(
-      'External liquidity venue credentials are unconfigured (Phase D); confirmed orders will be rejected cleanly without debits.'
+      'External liquidity venue routing is not configured; confirmed orders will not debit account balances.'
     );
   }
 
@@ -406,7 +406,7 @@ export function evaluateTradingOrder(params: {
 
   const primaryValidationError = inputValidationError
     ? inputValidationError
-    : hasInput || !liveAvailable || (isAuthenticated && (accountStatus !== 'active' || kycStatus !== 'approved'))
+    : hasInput || !liveAvailable || (isAuthenticated && (accountStatus !== 'active' || (side === 'sell' && kycStatus !== 'approved')))
       ? blockingErrors[0] ?? null
       : null;
 
@@ -478,7 +478,7 @@ export function buildPairSelectorOptions(params: {
     .map((p) => {
       const market = marketMap.get(p.symbol);
       const base = assetMap.get(p.baseAsset);
-      const ref = SANDBOX_REFERENCE_MARKETS[p.symbol];
+      const ref = REFERENCE_MARKET_QUOTES[p.symbol];
       const hasLive = Boolean(market && market.price > 0);
       const price = hasLive ? market!.price : (ref?.price ?? 0);
       const volume24h = hasLive ? market!.volume24h : (ref?.volume24h ?? 0);

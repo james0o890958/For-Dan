@@ -3,6 +3,7 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
+import { runPendingMigrations } from './server/migrate';
 import { createApiApp } from './server/app';
 
 const PORT =
@@ -13,6 +14,13 @@ const PORT =
 const HOST = '0.0.0.0';
 
 async function startServer() {
+  try {
+    const migrationResult = await runPendingMigrations();
+    console.log('Database migrations applied successfully:', migrationResult);
+  } catch (migErr) {
+    console.error('Database migration note (continuing startup):', migErr);
+  }
+
   const app = createApiApp();
   const httpServer = http.createServer(app);
 

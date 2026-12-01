@@ -73,12 +73,12 @@ export const OrderPreviewModal: React.FC<OrderPreviewModalProps> = ({
             >
               {isManualBuyMode
                 ? `Manual Crypto Purchase Preview · ${pair.symbol}`
-                : `Spot Order Preview · ${pair.symbol}`}
+                : `Order Preview · ${pair.symbol}`}
             </h2>
             <p className="mt-0.5 text-xs text-[#686D76] dark:text-[#9CA0A8]">
               {isManualBuyMode
                 ? 'Review recalculated payment total, estimated crypto received, fee, and payment network before generating payment instructions.'
-                : 'Review calculated order sizing, fees, and sandbox execution restrictions before proceeding.'}
+                : 'Review calculated order sizing, fees, and execution disclosures before proceeding.'}
             </p>
           </div>
           <button
@@ -211,11 +211,11 @@ export const OrderPreviewModal: React.FC<OrderPreviewModalProps> = ({
 
         {/* Disclosures */}
         <div
-          data-testid="preview-sandbox-warnings"
+          data-testid="preview-order-warnings"
           className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-3.5 space-y-1.5 text-xs text-[#4B5059] dark:text-[#9CA0A8]"
         >
           <p className="font-semibold text-[#111214] dark:text-[#F4F5F7]">
-            {isManualBuyMode ? 'Manual Settlement & Ledger Disclosure' : 'Sandbox Notice & Limitations'}
+            {isManualBuyMode ? 'Manual Settlement & Ledger Disclosure' : 'Execution Disclosure & Restrictions'}
           </p>
           {isManualBuyMode ? (
             <p>{MANUAL_PURCHASE_INTERNAL_LEDGER_DISCLOSURE}</p>

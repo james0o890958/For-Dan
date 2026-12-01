@@ -83,7 +83,7 @@ function makeOrder(overrides?: Partial<ManualPurchaseOrder>): ManualPurchaseOrde
   return { ...created.data!, ...overrides };
 }
 
-test('calculateManualPurchaseQuote computes market & limit BUY quotes and rejects SELL / Stop-Limit / KYC / disabled addresses', () => {
+test('calculateManualPurchaseQuote computes market & limit BUY quotes, allows active unverified users, and rejects SELL / Stop-Limit / closed accounts / disabled addresses', () => {
   const mkt = calculateManualPurchaseQuote({
     side: 'buy',
     orderType: 'MARKET',
@@ -166,7 +166,7 @@ test('calculateManualPurchaseQuote computes market & limit BUY quotes and reject
   assert.equal(disabledAddrBlocked.valid, false);
   assert.match(disabledAddrBlocked.error ?? '', /disabled/i);
 
-  const pendingKycBlocked = calculateManualPurchaseQuote({
+  const pendingKycAllowed = calculateManualPurchaseQuote({
     side: 'buy',
     orderType: 'MARKET',
     pair: BTC_PAIR,
@@ -179,7 +179,22 @@ test('calculateManualPurchaseQuote computes market & limit BUY quotes and reject
     receivingAddress: ACTIVE_RECEIVING_ADDR,
     networkConfig: TRC20_NETWORK,
   });
-  assert.equal(pendingKycBlocked.valid, false);
+  assert.equal(pendingKycAllowed.valid, true);
+
+  const closedBlocked = calculateManualPurchaseQuote({
+    side: 'buy',
+    orderType: 'MARKET',
+    pair: BTC_PAIR,
+    baseAsset: BTC_ASSET,
+    quoteAsset: USDT_ASSET,
+    requestedQuoteAmount: 1000,
+    referenceMarketPrice: 90000,
+    accountStatus: 'closed',
+    kycStatus: 'approved',
+    receivingAddress: ACTIVE_RECEIVING_ADDR,
+    networkConfig: TRC20_NETWORK,
+  });
+  assert.equal(closedBlocked.valid, false);
 });
 
 test('payment submission validates ownership, txHash format, duplicates, and blocks modification after PAYMENT_SUBMITTED', () => {

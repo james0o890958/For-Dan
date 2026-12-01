@@ -11,7 +11,7 @@ import {
   formatUsdt,
   roundAmount,
 } from '../../utils/tradingMath';
-import { SANDBOX_REFERENCE_MARKETS } from '../../utils/overviewModel';
+import { REFERENCE_MARKET_QUOTES } from '../../utils/overviewModel';
 
 export const AssetWalletDetailPage: React.FC = () => {
   const { symbol } = useParams<{ symbol: string }>();
@@ -31,7 +31,7 @@ export const AssetWalletDetailPage: React.FC = () => {
   const pairSymbol = `${decodedSymbol}/USDT`;
 
   const marketPriceObj = marketPrices.find((m) => m.symbol === pairSymbol);
-  const refMarket = SANDBOX_REFERENCE_MARKETS[pairSymbol];
+  const refMarket = REFERENCE_MARKET_QUOTES[pairSymbol];
 
   const hasLivePrice = marketPriceObj && marketPriceObj.price > 0;
   const priceUsdt = decodedSymbol === 'USDT' ? 1 : hasLivePrice ? marketPriceObj.price : (refMarket?.price ?? 0);

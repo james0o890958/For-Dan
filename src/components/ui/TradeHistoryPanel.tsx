@@ -495,7 +495,7 @@ export const TradeHistoryPanel: React.FC<{
           {!isAuthenticated ? (
             <div className="py-8 text-center space-y-2">
               <p className="text-xs font-medium text-[#686D76] dark:text-[#7E828A]">
-                Sign in to view open spot orders. No simulated or fabricated orders are created in guest mode.
+                Sign in to view open orders for your account.
               </p>
               <Link
                 to="/login"
@@ -507,10 +507,10 @@ export const TradeHistoryPanel: React.FC<{
           ) : filteredOpenOrders.length === 0 ? (
             <div className="py-8 px-4 text-center rounded-lg bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A]">
               <p className="text-xs font-semibold text-[#111214] dark:text-[#F4F5F7]">
-                No Open Spot Orders
+                No Open Orders
               </p>
               <p className="mt-1 text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                Resting limit orders only persist once live OMS and liquidity routing are enabled in Phase D.
+                Open orders will appear here once external liquidity routing is configured.
               </p>
             </div>
           ) : (
@@ -570,7 +570,7 @@ export const TradeHistoryPanel: React.FC<{
           {!isAuthenticated ? (
             <div className="py-8 text-center space-y-2">
               <p className="text-xs font-medium text-[#686D76] dark:text-[#7E828A]">
-                Sign in to inspect submitted, filled, and rejected spot order records.
+                Sign in to inspect submitted, filled, and rejected order records.
               </p>
               <Link
                 to="/login"
@@ -582,7 +582,7 @@ export const TradeHistoryPanel: React.FC<{
           ) : filteredOrderHistory.length === 0 ? (
             <div className="py-8 px-4 text-center rounded-lg bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A]">
               <p className="text-xs font-semibold text-[#111214] dark:text-[#F4F5F7]">
-                No Spot Order History
+                No Order History
               </p>
               <p className="mt-1 text-[11px] text-[#686D76] dark:text-[#7E828A]">
                 Submitted or rejected order attempts for this account appear here automatically.

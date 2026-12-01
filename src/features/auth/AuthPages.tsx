@@ -342,7 +342,7 @@ export const RegisterPage: React.FC = () => {
         </button>
 
         <p className="text-center text-xs text-[#686D76] dark:text-[#7E828A]">
-          New accounts start with 0.00 available and 0.00 reserved balances across all assets and require KYC approval prior to deposits, trading, or withdrawals.
+          New accounts start with 0.00 available and 0.00 reserved balances across all assets. Identity verification (KYC) is required before submitting withdrawals.
         </p>
 
         <div className="text-center pt-1">

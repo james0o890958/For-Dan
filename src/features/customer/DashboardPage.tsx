@@ -31,7 +31,6 @@ import {
   timeframeSummaryText,
   type ActivityFilter,
   type MarketOverviewFilter,
-  type OverviewDataMode,
   type PortfolioChartTimeframe,
 } from '../../utils/overviewModel';
 import { formatUsdt } from '../../utils/tradingMath';
@@ -65,7 +64,6 @@ export const DashboardPage: React.FC = () => {
   } = useAppState();
 
   const [timeframe, setTimeframe] = useState<PortfolioChartTimeframe>('7D');
-  const [preferredDataMode, setPreferredDataMode] = useState<OverviewDataMode | undefined>(undefined);
   const [marketFilter, setMarketFilter] = useState<MarketOverviewFilter>('popular');
   const [marketSearch, setMarketSearch] = useState('');
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>('all');
@@ -76,10 +74,9 @@ export const DashboardPage: React.FC = () => {
         userBalances: currentUserBalances,
         marketPrices,
         assets,
-        preferredMode: currentProfile ? preferredDataMode : 'sandbox',
         timeframe,
       }),
-    [currentUserBalances, marketPrices, assets, currentProfile, preferredDataMode, timeframe]
+    [currentUserBalances, marketPrices, assets, timeframe]
   );
 
   const marketRows = useMemo(
@@ -109,7 +106,6 @@ export const DashboardPage: React.FC = () => {
         trades: currentUserTrades,
         ledgerTransactions: currentUserTransactions,
         filter: activityFilter,
-        useSandboxSampleWhenEmpty: portfolio.dataMode === 'sandbox',
       }),
     [
       currentUserDeposits,
@@ -117,7 +113,6 @@ export const DashboardPage: React.FC = () => {
       currentUserTrades,
       currentUserTransactions,
       activityFilter,
-      portfolio.dataMode,
     ]
   );
 
@@ -129,8 +124,8 @@ export const DashboardPage: React.FC = () => {
       title="Overview"
       subtitle={
         currentProfile
-          ? `Account ${currentProfile.publicUserId} · ${portfolio.usingSimulatedBalances ? 'Sandbox Simulated Holdings' : 'Live Account Ledger'}`
-          : 'Sandbox Exchange Overview · Simulated portfolio and reference activity'
+          ? `Account ${currentProfile.publicUserId} · Portfolio Summary`
+          : 'Exchange Overview · Market quotes and portfolio ledger'
       }
       actions={
         currentProfile ? (
@@ -162,54 +157,6 @@ export const DashboardPage: React.FC = () => {
       }
     >
       <div className="space-y-6">
-        {/* Sandbox / Environment Transparency Banner */}
-        <div className="rounded-xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-[#4B5059] dark:text-[#9CA0A8]">
-            <span className="font-semibold text-[#111214] dark:text-[#F4F5F7]">
-              {portfolio.usingSimulatedBalances ? 'Sandbox Simulation Active' : 'Live Ledger View'}
-            </span>
-            {' · '}
-            <span>
-              {portfolio.usingSimulatedBalances
-                ? 'Displayed portfolio balances and sample records simulate exchange activity with virtual test funds and do not represent real-money assets or mainnet transactions.'
-                : 'Showing your account ledger balances (0.00 starting funds until custody deposits settle).'}
-            </span>
-          </div>
-
-          {currentProfile && (
-            <div
-              role="group"
-              aria-label="Portfolio data source"
-              className="inline-flex items-center p-0.5 rounded-lg bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] shrink-0"
-            >
-              <button
-                type="button"
-                onClick={() => setPreferredDataMode('sandbox')}
-                aria-pressed={portfolio.dataMode === 'sandbox'}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
-                  portfolio.dataMode === 'sandbox'
-                    ? 'bg-[#004AE2] text-white'
-                    : 'text-[#686D76] dark:text-[#9CA0A8]'
-                }`}
-              >
-                Sandbox Preview
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreferredDataMode('live')}
-                aria-pressed={portfolio.dataMode === 'live'}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
-                  portfolio.dataMode === 'live'
-                    ? 'bg-[#004AE2] text-white'
-                    : 'text-[#686D76] dark:text-[#9CA0A8]'
-                }`}
-              >
-                Account Ledger
-              </button>
-            </div>
-          )}
-        </div>
-
         {/* KYC Notice when logged in and unverified */}
         {currentProfile && currentProfile.kycStatus !== 'approved' && (
           <div className="rounded-xl bg-white dark:bg-[#141518] border border-[#D97706]/40 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -218,7 +165,7 @@ export const DashboardPage: React.FC = () => {
                 Identity Verification ({currentProfile.kycStatus.replace('_', ' ')})
               </p>
               <p className="mt-0.5 text-xs text-[#686D76] dark:text-[#7E828A]">
-                Explore markets and sandbox analytics anytime. Live custody deposits, spot execution, and withdrawals require approved KYC.
+                Deposits and crypto purchase requests are available now. Complete KYC verification to unlock withdrawals and higher compliance tiers.
               </p>
             </div>
             <Link
@@ -273,8 +220,7 @@ export const DashboardPage: React.FC = () => {
                   </span>
                 </div>
                 <p className="mt-1 text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                  {timeframeSummaryText(timeframe)} ·{' '}
-                  {portfolio.usingSimulatedBalances ? 'Simulated valuation' : 'Verified ledger valuation'}
+                  {timeframeSummaryText(timeframe)} · Ledger valuation
                 </p>
               </div>
 
@@ -344,7 +290,7 @@ export const DashboardPage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold">Quick Actions</h2>
                 <span className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                  Sandbox Ready
+                  Account Actions
                 </span>
               </div>
 
@@ -471,7 +417,7 @@ export const DashboardPage: React.FC = () => {
                 </>
               ) : (
                 <div className="py-6 text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Live account balances are currently 0.00 USDT. Switch to Sandbox Preview above or initiate a verified deposit when enabled.
+                  Account balances are currently 0.00 USDT. Deposit supported assets or buy crypto to fund your wallet.
                 </div>
               )}
             </section>
@@ -522,7 +468,7 @@ export const DashboardPage: React.FC = () => {
                 <MarketFeedLabel status={marketSettings.providerStatus} />
                 {usingReferenceFeed && (
                   <span className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                    · Sandbox Reference Quotes
+                    · Reference Quotes
                   </span>
                 )}
               </div>
@@ -665,11 +611,6 @@ export const DashboardPage: React.FC = () => {
           <div className="px-5 py-4 border-b border-[#E2E4E9] dark:border-[#22242A] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               <h2 className="text-base font-semibold">Recent Activity</h2>
-              {activity.isSandboxSample && (
-                <span className="text-[11px] font-medium text-[#686D76] dark:text-[#9CA0A8] border border-[#D4D7DF] dark:border-[#2A2C34] rounded px-2 py-0.5">
-                  Sandbox Sample Activity
-                </span>
-              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3">

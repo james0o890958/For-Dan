@@ -52,7 +52,7 @@ export function calculateSpotBuyPreview(params: {
   availableUsdt: number;
   minOrderUsdt: number;
   dataStatus: MarketDataStatus;
-  kycStatus: KycStatus;
+  kycStatus?: KycStatus;
   accountStatus: AccountStatus;
   pairEnabled: boolean;
   assetEnabled: boolean;
@@ -64,7 +64,6 @@ export function calculateSpotBuyPreview(params: {
     availableUsdt,
     minOrderUsdt,
     dataStatus,
-    kycStatus,
     accountStatus,
     pairEnabled,
     assetEnabled,
@@ -88,9 +87,6 @@ export function calculateSpotBuyPreview(params: {
           ? 'Account is closed. Trading is disabled.'
           : 'Account is suspended. Trading is disabled.',
     };
-  }
-  if (kycStatus !== 'approved') {
-    return { ...empty, error: 'Approved KYC verification is required before trading.' };
   }
   if (!pairEnabled || !assetEnabled) {
     return { ...empty, error: 'This trading pair is currently disabled.' };

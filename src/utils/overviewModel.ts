@@ -40,14 +40,13 @@ export function formatQuantityDisplay(value: number, maxDecimals = 6): string {
 }
 
 export type PortfolioChartTimeframe = '24H' | '7D' | '30D' | '90D' | 'ALL';
-export type OverviewDataMode = 'sandbox' | 'live';
 export type MarketOverviewFilter = 'popular' | 'watchlist' | 'gainers' | 'all';
 export type ActivityFilter = 'all' | 'deposit' | 'withdrawal' | 'trade' | 'transfer';
 export type MarketQuoteSource = 'live' | 'cached' | 'reference' | 'unavailable';
 
 export const WATCHLIST_STORAGE_KEY = 'exchange_overview_watchlist_v1';
 
-export interface SandboxReferenceMarket {
+export interface ReferenceMarketQuote {
   symbol: string;
   price: number;
   change24hPct: number;
@@ -80,7 +79,7 @@ export function toggleWatchlistSymbol(list: string[], symbol: string): string[] 
     : [...list, normalized];
 }
 
-export const SANDBOX_REFERENCE_MARKETS: Record<string, SandboxReferenceMarket> = {
+export const REFERENCE_MARKET_QUOTES: Record<string, ReferenceMarketQuote> = {
   'BTC/USDT': {
     symbol: 'BTC/USDT',
     price: 94280.5,
@@ -146,49 +145,6 @@ export const SANDBOX_REFERENCE_MARKETS: Record<string, SandboxReferenceMarket> =
   },
 };
 
-export const SANDBOX_BALANCES: WalletBalance[] = [
-  {
-    id: 'sbx-bal-usdt',
-    userId: 'sandbox-preview',
-    assetSymbol: 'USDT',
-    available: 12450.0,
-    reserved: 1850.0,
-    updatedAt: '2026-11-23T05:00:00Z',
-  },
-  {
-    id: 'sbx-bal-btc',
-    userId: 'sandbox-preview',
-    assetSymbol: 'BTC',
-    available: 0.215,
-    reserved: 0.025,
-    updatedAt: '2026-11-23T05:00:00Z',
-  },
-  {
-    id: 'sbx-bal-eth',
-    userId: 'sandbox-preview',
-    assetSymbol: 'ETH',
-    available: 2.85,
-    reserved: 0.35,
-    updatedAt: '2026-11-23T05:00:00Z',
-  },
-  {
-    id: 'sbx-bal-sol',
-    userId: 'sandbox-preview',
-    assetSymbol: 'SOL',
-    available: 24.0,
-    reserved: 0.0,
-    updatedAt: '2026-11-23T05:00:00Z',
-  },
-  {
-    id: 'sbx-bal-xrp',
-    userId: 'sandbox-preview',
-    assetSymbol: 'XRP',
-    available: 1450.0,
-    reserved: 0.0,
-    updatedAt: '2026-11-23T05:00:00Z',
-  },
-];
-
 export interface PortfolioAllocationItem {
   symbol: string;
   name: string;
@@ -212,8 +168,6 @@ export interface PortfolioChartPoint {
 }
 
 export interface PortfolioOverviewModel {
-  dataMode: OverviewDataMode;
-  usingSimulatedBalances: boolean;
   hasLiveBalances: boolean;
   totalValueUsdt: number;
   availableBalanceUsdt: number;
@@ -231,7 +185,7 @@ export function resolveEffectiveMarketPrices(marketPrices: MarketPrice[]): {
   let usingReferenceFallback = false;
   const prices = marketPrices.map((mp) => {
     if (mp.price > 0) return mp;
-    const ref = SANDBOX_REFERENCE_MARKETS[mp.symbol];
+    const ref = REFERENCE_MARKET_QUOTES[mp.symbol];
     if (!ref) return mp;
     usingReferenceFallback = true;
     return {
@@ -321,27 +275,14 @@ export function buildPortfolioOverviewModel(params: {
   userBalances: WalletBalance[];
   marketPrices: MarketPrice[];
   assets: Asset[];
-  preferredMode?: OverviewDataMode;
   timeframe: PortfolioChartTimeframe;
   nowMs?: number;
 }): PortfolioOverviewModel {
-  const { userBalances, marketPrices, assets, preferredMode, timeframe, nowMs } = params;
+  const { userBalances, marketPrices, assets, timeframe, nowMs } = params;
   const { prices } = resolveEffectiveMarketPrices(marketPrices);
 
-  const liveSummary = calculatePortfolioSummary(userBalances, prices, assets);
-  const hasLiveBalances = liveSummary.totalUsdt > 0;
-
-  const dataMode: OverviewDataMode =
-    preferredMode === 'live'
-      ? 'live'
-      : preferredMode === 'sandbox'
-        ? 'sandbox'
-        : hasLiveBalances
-          ? 'live'
-          : 'sandbox';
-
-  const activeBalances = dataMode === 'sandbox' ? SANDBOX_BALANCES : userBalances;
-  const activeSummary = calculatePortfolioSummary(activeBalances, prices, assets);
+  const activeSummary = calculatePortfolioSummary(userBalances, prices, assets);
+  const hasLiveBalances = activeSummary.totalUsdt > 0;
 
   let availableBalanceUsdt = 0;
   let lockedBalanceUsdt = 0;
@@ -388,8 +329,6 @@ export function buildPortfolioOverviewModel(params: {
       : 0;
 
   return {
-    dataMode,
-    usingSimulatedBalances: dataMode === 'sandbox',
     hasLiveBalances,
     totalValueUsdt: activeSummary.totalUsdt,
     availableBalanceUsdt,
@@ -424,7 +363,7 @@ export interface MarketOverviewRow {
   updatedAt: string;
 }
 
-export function buildSparklineForPair(mp: MarketPrice, fallback?: SandboxReferenceMarket): number[] {
+export function buildSparklineForPair(mp: MarketPrice, fallback?: ReferenceMarketQuote): number[] {
   if (mp.candles.length >= 4) {
     return mp.candles.slice(-12).map((c) => c.close);
   }
@@ -478,7 +417,7 @@ export function resolveMarketOverviewRows(params: {
       const [baseAsset, quoteAsset = 'USDT'] = mp.symbol.split('/');
       const asset = assetMap.get(baseAsset);
       const pair = pairMap.get(mp.symbol);
-      const ref = SANDBOX_REFERENCE_MARKETS[mp.symbol];
+      const ref = REFERENCE_MARKET_QUOTES[mp.symbol];
       const isLivePrice = mp.price > 0;
       const effectivePrice = isLivePrice ? mp.price : (ref?.price ?? 0);
       const effectiveChange = isLivePrice ? mp.change24hPct : (ref?.change24hPct ?? 0);
@@ -551,77 +490,6 @@ export interface ActivityRow {
   statusTone: 'positive' | 'pending' | 'negative' | 'neutral';
   referenceId: string;
   createdAt: string;
-  isSandboxSample: boolean;
-}
-
-export function buildSandboxSampleActivity(nowMs = Date.UTC(2026, 10, 23, 12, 0, 0)): ActivityRow[] {
-  return [
-    {
-      id: 'sbx-act-1',
-      category: 'trade',
-      typeLabel: 'Spot Buy',
-      assetSymbol: 'BTC',
-      description: 'Simulated BTC/USDT Market Fill',
-      amountDisplay: '+0.042000 BTC',
-      status: 'Simulated Filled',
-      statusTone: 'positive',
-      referenceId: 'SBX-TRD-90412',
-      createdAt: new Date(nowMs - 45 * 60 * 1000).toISOString(),
-      isSandboxSample: true,
-    },
-    {
-      id: 'sbx-act-2',
-      category: 'deposit',
-      typeLabel: 'Deposit',
-      assetSymbol: 'USDT',
-      description: 'Sandbox Credit (TRC-20 Test Vault)',
-      amountDisplay: '+5,000.00 USDT',
-      status: 'Sandbox Credited',
-      statusTone: 'positive',
-      referenceId: 'SBX-DEP-88210',
-      createdAt: new Date(nowMs - 4 * 3600 * 1000).toISOString(),
-      isSandboxSample: true,
-    },
-    {
-      id: 'sbx-act-3',
-      category: 'trade',
-      typeLabel: 'Spot Sell',
-      assetSymbol: 'ETH',
-      description: 'Simulated ETH/USDT Market Fill',
-      amountDisplay: '-0.850000 ETH',
-      status: 'Simulated Filled',
-      statusTone: 'positive',
-      referenceId: 'SBX-TRD-87904',
-      createdAt: new Date(nowMs - 14 * 3600 * 1000).toISOString(),
-      isSandboxSample: true,
-    },
-    {
-      id: 'sbx-act-4',
-      category: 'withdrawal',
-      typeLabel: 'Withdrawal',
-      assetSymbol: 'USDT',
-      description: 'Sandbox Withdrawal Queue (ERC-20)',
-      amountDisplay: '-1,850.00 USDT',
-      status: 'Pending Review',
-      statusTone: 'pending',
-      referenceId: 'SBX-WD-87411',
-      createdAt: new Date(nowMs - 26 * 3600 * 1000).toISOString(),
-      isSandboxSample: true,
-    },
-    {
-      id: 'sbx-act-5',
-      category: 'transfer',
-      typeLabel: 'Allocation',
-      assetSymbol: 'SOL',
-      description: 'Sandbox Starter Allocation Grant',
-      amountDisplay: '+24.000000 SOL',
-      status: 'Test Environment',
-      statusTone: 'neutral',
-      referenceId: 'SBX-INIT-00105',
-      createdAt: new Date(nowMs - 72 * 3600 * 1000).toISOString(),
-      isSandboxSample: true,
-    },
-  ];
 }
 
 export function buildRecentActivityRows(params: {
@@ -630,17 +498,13 @@ export function buildRecentActivityRows(params: {
   trades: Trade[];
   ledgerTransactions: LedgerTransaction[];
   filter?: ActivityFilter;
-  useSandboxSampleWhenEmpty?: boolean;
-  nowMs?: number;
-}): { rows: ActivityRow[]; isSandboxSample: boolean } {
+}): { rows: ActivityRow[] } {
   const {
     deposits,
     withdrawals,
     trades,
     ledgerTransactions,
     filter = 'all',
-    useSandboxSampleWhenEmpty = true,
-    nowMs,
   } = params;
 
   const liveRows: ActivityRow[] = [];
@@ -662,7 +526,6 @@ export function buildRecentActivityRows(params: {
             : 'pending',
       referenceId: d.txHash.slice(0, 14),
       createdAt: d.createdAt,
-      isSandboxSample: false,
     });
   }
 
@@ -683,7 +546,6 @@ export function buildRecentActivityRows(params: {
             : 'pending',
       referenceId: w.id.toUpperCase(),
       createdAt: w.createdAt,
-      isSandboxSample: false,
     });
   }
 
@@ -699,7 +561,6 @@ export function buildRecentActivityRows(params: {
       statusTone: 'positive',
       referenceId: t.venueTradeId,
       createdAt: t.createdAt,
-      isSandboxSample: false,
     });
   }
 
@@ -716,22 +577,14 @@ export function buildRecentActivityRows(params: {
         statusTone: 'neutral',
         referenceId: tx.referenceId,
         createdAt: tx.createdAt,
-        isSandboxSample: false,
       });
     }
   }
 
-  const hasLiveHistory = liveRows.length > 0;
-  const sourceRows = hasLiveHistory
-    ? liveRows.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    : useSandboxSampleWhenEmpty
-      ? buildSandboxSampleActivity(nowMs)
-      : [];
-
+  const sourceRows = liveRows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const filtered = filter === 'all' ? sourceRows : sourceRows.filter((r) => r.category === filter);
   return {
     rows: filtered,
-    isSandboxSample: !hasLiveHistory && useSandboxSampleWhenEmpty,
   };
 }
 
@@ -815,7 +668,7 @@ export function timeframeSummaryText(tf: PortfolioChartTimeframe | MarketTimefra
     case '90D':
       return 'Past 90 days';
     case 'ALL':
-      return 'Since sandbox inception';
+      return 'All available history';
     default:
       return String(tf);
   }

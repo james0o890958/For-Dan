@@ -173,7 +173,7 @@ test('evaluateTradingOrder enforces minimum order, insufficient balance, auth, K
   });
   assert.equal(stopLimit.canOpenPreview, true);
   assert.equal(stopLimit.canSubmitOrder, false);
-  assert.ok(stopLimit.blockingErrors.some((e) => /Stop-limit conditional trigger engine/i.test(e)));
+  assert.ok(stopLimit.blockingErrors.some((e) => /Stop-limit conditional trigger matching is currently unavailable/i.test(e)));
 
   const offlineGuest = evaluateTradingOrder({
     side: 'buy',
@@ -227,6 +227,56 @@ test('evaluateTradingOrder enforces minimum order, insufficient balance, auth, K
   });
   assert.match(guestBelowMin.primaryValidationError ?? '', /Minimum order value/i);
   assert.equal(guestBelowMin.canSubmitOrder, false);
+
+  const unverifiedBuy = evaluateTradingOrder({
+    side: 'buy',
+    orderType: 'market',
+    stopPriceInput: '',
+    priceInput: '',
+    quantityInput: '',
+    totalInput: '100',
+    lastEditedField: 'total',
+    marketPrice: 90000,
+    referencePrice: 90000,
+    feeRate: 0.001,
+    minOrderUsdt: 10,
+    availableUsdt: 1000,
+    availableBase: 0,
+    dataStatus: 'live',
+    isAuthenticated: true,
+    accountStatus: 'active',
+    kycStatus: 'not_submitted',
+    pairEnabled: true,
+    assetEnabled: true,
+    baseAsset: 'BTC',
+  });
+  assert.equal(unverifiedBuy.canSubmitOrder, true);
+  assert.equal(unverifiedBuy.blockingErrors.length, 0);
+
+  const unverifiedSell = evaluateTradingOrder({
+    side: 'sell',
+    orderType: 'market',
+    stopPriceInput: '',
+    priceInput: '',
+    quantityInput: '0.01',
+    totalInput: '900',
+    lastEditedField: 'quantity',
+    marketPrice: 90000,
+    referencePrice: 90000,
+    feeRate: 0.001,
+    minOrderUsdt: 10,
+    availableUsdt: 1000,
+    availableBase: 1,
+    dataStatus: 'live',
+    isAuthenticated: true,
+    accountStatus: 'active',
+    kycStatus: 'not_submitted',
+    pairEnabled: true,
+    assetEnabled: true,
+    baseAsset: 'BTC',
+  });
+  assert.equal(unverifiedSell.canSubmitOrder, false);
+  assert.ok(unverifiedSell.blockingErrors.some((e) => /KYC/i.test(e)));
 });
 
 test('partitionSpotOrders splits open vs historical orders and buildPairSelectorOptions filters cleanly', () => {

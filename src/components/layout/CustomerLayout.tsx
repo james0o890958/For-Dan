@@ -534,7 +534,7 @@ export const CustomerLayout: React.FC<{
                     {!currentProfile ? (
                       <div className="p-4 space-y-2 text-xs">
                         <p className="font-semibold text-[#111214] dark:text-[#F4F5F7]">
-                          Sandbox Workspace Notice
+                          Account Notifications
                         </p>
                         <p className="text-[#686D76] dark:text-[#7E828A] leading-relaxed">
                           Account alerts, deposit confirmations, and compliance messages appear here once you sign in.
@@ -653,7 +653,7 @@ export const CustomerLayout: React.FC<{
                       </>
                     ) : (
                       <>
-                        <p className="text-xs font-semibold">Live Preview Mode</p>
+                        <p className="text-xs font-semibold">Guest Session</p>
                         <p className="mt-0.5 text-[11px] text-[#686D76] dark:text-[#7E828A]">
                           Sign in for persistent KYC, ledger, and deposit/withdrawal access.
                         </p>

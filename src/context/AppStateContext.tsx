@@ -83,7 +83,7 @@ import {
   toggleReceivingAddressStatusRecord,
   upsertReceivingAddressRecord,
 } from '../utils/manualPurchaseEngine';
-import { SANDBOX_REFERENCE_MARKETS } from '../utils/overviewModel';
+import { REFERENCE_MARKET_QUOTES } from '../utils/overviewModel';
 import {
   calculateSpotBuyPreview,
   calculateSpotSellPreview,
@@ -1049,9 +1049,6 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             : 'Account is suspended. Deposits are disabled.',
       };
     }
-    if (currentProfile.kycStatus !== 'approved') {
-      return { ok: false, message: 'Approved KYC verification is required before generating deposit addresses.' };
-    }
     const existing = depositAddresses.find(
       (d) =>
         d.userId === currentProfile.id &&
@@ -1101,9 +1098,6 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     if (currentProfile.accountStatus !== 'active') {
       return { ok: false, message: `Account is ${currentProfile.accountStatus}. Deposits are disabled.` };
-    }
-    if (currentProfile.kycStatus !== 'approved') {
-      return { ok: false, message: 'Approved KYC verification is required before submitting deposits.' };
     }
     const net = networks.find(
       (n) =>
@@ -1414,8 +1408,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const submitSpotOrder = async (input: SpotTradeInput): Promise<ActionResult> => {
     if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
-    if (currentProfile.kycStatus !== 'approved') {
-      return { ok: false, message: 'Approved KYC verification is required before executing trades.' };
+    if (input.side === 'sell' && currentProfile.kycStatus !== 'approved') {
+      return { ok: false, message: 'Approved KYC verification is required before selling assets.' };
     }
     const pair = tradingPairs.find((p) => p.symbol === input.pairSymbol);
     if (!pair) return { ok: false, message: 'Selected trading pair not found.' };
@@ -1540,7 +1534,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     receivingAddressId: string;
   }): Promise<ActionResult & { order?: ManualPurchaseOrder }> => {
     if (!currentProfile) {
-      return { ok: false, message: 'Please sign in with an approved KYC account first.' };
+      return { ok: false, message: 'Please sign in first.' };
     }
 
     if (backendMode) {
@@ -1562,7 +1556,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const baseAsset = pair ? assets.find((a) => a.symbol === pair.baseAsset) : undefined;
     const quoteAsset = pair ? assets.find((a) => a.symbol === pair.quoteAsset) : undefined;
     const market = pair ? marketPrices.find((m) => m.symbol === pair.symbol) : undefined;
-    const refFallback = pair ? SANDBOX_REFERENCE_MARKETS[pair.symbol]?.price ?? 0 : 0;
+    const refFallback = pair ? REFERENCE_MARKET_QUOTES[pair.symbol]?.price ?? 0 : 0;
     const referenceMarketPrice =
       market && market.price > 0 ? market.price : refFallback;
 

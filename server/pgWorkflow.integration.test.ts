@@ -279,7 +279,7 @@ test(
         assert.ok((trc?.auditHistory.length ?? 0) >= 1);
       });
 
-      await t.test('Phase 2.5 order creation, KYC/closed checks, malformed ID 404, ownership isolation, and cancellation', async () => {
+      await t.test('Phase 2.5 order creation, unverified active user allowed, closed check, malformed ID 404, ownership isolation, and cancellation', async () => {
         // Malformed UUID id returns clean 404 instead of 500
         const malformedPay = await api('POST', '/purchase-orders/not-a-uuid/payment', {
           userId: TEST_FIXTURE_IDS.customerApproved,
@@ -287,8 +287,8 @@ test(
         });
         assert.equal(malformedPay.status, 404);
 
-        // Pending KYC user blocked (400)
-        const kycRes = await api('POST', '/purchase-orders', {
+        // Active user with pending KYC can create a buy purchase order (201)
+        const kycRes = await api<ManualPurchaseOrder>('POST', '/purchase-orders', {
           userId: TEST_FIXTURE_IDS.customerKycPending,
           body: {
             pairSymbol: 'BTC/USDT',
@@ -297,8 +297,12 @@ test(
             receivingAddressId: TEST_FIXTURE_IDS.receivingAddressUsdtTrc20,
           },
         });
-        assert.equal(kycRes.status, 400);
-        assert.match(kycRes.body.message ?? '', /KYC/i);
+        assert.equal(kycRes.status, 201);
+        const pendingKycCancel = await api('POST', `/purchase-orders/${kycRes.body.data!.id}/cancel`, {
+          userId: TEST_FIXTURE_IDS.customerKycPending,
+          body: { reason: 'Cleanup after test order creation' },
+        });
+        assert.equal(pendingKycCancel.status, 200);
 
         // Closed customer blocked (400)
         const closedRes = await api('POST', '/purchase-orders', {

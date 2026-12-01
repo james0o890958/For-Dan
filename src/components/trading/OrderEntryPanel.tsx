@@ -151,13 +151,13 @@ export const OrderEntryPanel: React.FC<OrderEntryPanelProps> = ({
         ))}
       </div>
 
-      {/* Stop-Limit Honest Sandbox Disclosure */}
+      {/* Stop-Limit Disclosure */}
       {orderType === 'stop_limit' && (
         <div
-          data-testid="stop-limit-sandbox-notice"
+          data-testid="stop-limit-notice"
           className="rounded-lg bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D97706]/40 px-3 py-2 text-[11px] text-[#4B5059] dark:text-[#9CA0A8]"
         >
-          <span className="font-semibold text-[#D97706]">Preview Only</span> · Conditional stop-trigger matching is inactive in sandbox. Use Limit or Market to preview submission checks.
+          <span className="font-semibold text-[#D97706]">Unavailable</span> · Conditional stop-trigger matching is currently disabled. Use Limit or Market to place a buy purchase order.
         </div>
       )}
 
@@ -193,7 +193,7 @@ export const OrderEntryPanel: React.FC<OrderEntryPanelProps> = ({
               ? side === 'buy'
                 ? `${formatUsdt(availableUsdt)} USDT`
                 : `${formatQty(availableBase)} ${activePair.baseAsset}`
-              : '0.00 (Sandbox Guest)'}
+              : '0.00 (Sign in)'}
           </span>
         </div>
         {isAuthenticated && (
@@ -435,7 +435,7 @@ export const OrderEntryPanel: React.FC<OrderEntryPanelProps> = ({
 
       {side === 'sell' && (
         <p className="rounded-lg bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] px-3 py-2 text-[11px] text-[#686D76] dark:text-[#9CA0A8]">
-          Manual order fulfilment supports BUY crypto purchases only. SELL execution requires Phase D liquidity routing.
+          Manual order fulfilment supports BUY crypto purchases only. SELL execution requires an active external liquidity venue.
         </p>
       )}
 
@@ -491,7 +491,7 @@ export const OrderEntryPanel: React.FC<OrderEntryPanelProps> = ({
             to="/login"
             className="text-xs font-semibold text-[#004AE2] dark:text-[#60A5FA] hover:underline"
           >
-            Sign in with verified KYC account to submit orders
+            Sign in to submit orders
           </Link>
         </div>
       )}

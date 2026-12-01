@@ -132,7 +132,7 @@ export function calculateManualPurchaseQuote(params: {
   limitPrice?: number | null;
   referenceMarketPrice: number;
   accountStatus: AccountStatus;
-  kycStatus: KycStatus;
+  kycStatus?: KycStatus;
   receivingAddress: ReceivingAddress | undefined;
   networkConfig: NetworkConfig | undefined;
 }): ManualPurchaseQuote {
@@ -163,7 +163,7 @@ export function calculateManualPurchaseQuote(params: {
   if (params.orderType !== 'MARKET' && params.orderType !== 'LIMIT') {
     return {
       ...empty,
-      error: 'Manual purchase requests support Market or Limit buy orders only (Stop-Limit is preview-only).',
+      error: 'Manual purchase requests support Market or Limit buy orders only (Stop-Limit is disabled).',
     };
   }
 
@@ -174,13 +174,6 @@ export function calculateManualPurchaseQuote(params: {
         params.accountStatus === 'closed'
           ? 'Account is closed. Purchase requests are disabled.'
           : 'Account is suspended. Purchase requests are disabled.',
-    };
-  }
-
-  if (params.kycStatus !== 'approved') {
-    return {
-      ...empty,
-      error: 'Approved KYC verification is required before submitting a manual crypto purchase order.',
     };
   }
 

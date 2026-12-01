@@ -15,7 +15,7 @@ import { useAppState } from '../../context/AppStateContext';
 import { formatCompactVolume, quoteSourceLabelText } from '../../utils/marketsModel';
 import {
   formatMarketPriceDisplay,
-  SANDBOX_REFERENCE_MARKETS,
+  REFERENCE_MARKET_QUOTES,
   type MarketQuoteSource,
 } from '../../utils/overviewModel';
 import { roundAmount } from '../../utils/tradingMath';
@@ -61,7 +61,7 @@ export const MarketDetailPage: React.FC = () => {
     );
   }
 
-  const refQuote = SANDBOX_REFERENCE_MARKETS[decodedSymbol];
+  const refQuote = REFERENCE_MARKET_QUOTES[decodedSymbol];
   const hasLiveTicker = market.price > 0;
   const displayPrice = hasLiveTicker ? market.price : (refQuote?.price ?? 0);
   const displayChange = hasLiveTicker ? market.change24hPct : (refQuote?.change24hPct ?? 0);
@@ -132,7 +132,7 @@ export const MarketDetailPage: React.FC = () => {
 
         {quoteSource === 'reference' && (
           <div className="rounded-xl bg-white dark:bg-[#141518] border border-[#D97706]/40 px-4 py-3 text-xs text-[#4B5059] dark:text-[#9CA0A8]">
-            <strong className="text-[#D97706]">Sandbox Reference Quote</strong> · Live upstream venue feed is offline. Displayed figures and chart curve are illustrative sandbox references and cannot be executed as live spot orders.
+            <strong className="text-[#D97706]">Reference Quote</strong> · Live upstream venue feed is offline. Displayed figures are offline reference values and cannot be executed as live market orders.
           </div>
         )}
 
@@ -279,9 +279,9 @@ export const MarketDetailPage: React.FC = () => {
             className="lg:col-span-5 rounded-xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-5 flex flex-col justify-between gap-4"
           >
             <div className="space-y-1.5">
-              <h3 className="text-sm font-semibold">Spot Trading Workspace</h3>
+              <h3 className="text-sm font-semibold">Trading Workspace</h3>
               <p className="text-xs text-[#686D76] dark:text-[#7E828A] leading-relaxed">
-                Open the spot terminal pre-configured with {decodedSymbol}. Order execution requires authentication, approved KYC, and active live feed pricing.
+                Open the trading workspace pre-configured with {decodedSymbol}. Sign in with an active account to create a purchase order.
               </p>
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -306,7 +306,7 @@ export const MarketDetailPage: React.FC = () => {
               className="inline-flex items-center justify-center gap-2 py-2.5 rounded-lg border border-[#D4D7DF] dark:border-[#2A2C34] text-xs font-semibold text-[#004AE2] dark:text-[#60A5FA] hover:bg-[#F4F5F7] dark:hover:bg-[#1B1D22] transition-colors"
             >
               <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Open {decodedSymbol} in Spot Terminal</span>
+              <span>Open {decodedSymbol} in Trading Workspace</span>
             </Link>
           </section>
         </div>
