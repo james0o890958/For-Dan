@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { Router, type Request, type RequestHandler } from 'express';
+import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { getEnvConfig } from '../config';
 import { dbQuery, withTransaction } from '../db';
 import {
@@ -182,6 +183,16 @@ export interface AuthRouteServiceOverrides {
   isBackendReady?: () => boolean;
   lookupEmailByPublicUserId?: (publicUserId: string) => Promise<string | null>;
   lookupEmailByPhone?: (phone: string) => Promise<string | null>;
+  createAuthUser?: (params: {
+    email: string;
+    password: string;
+    email_confirm: boolean;
+    user_metadata: Record<string, unknown>;
+  }) => Promise<{
+    data: { user: { id: string } | null };
+    error: { message?: string } | null;
+  }>;
+  deleteAuthUser?: (userId: string) => Promise<unknown>;
   signInWithPassword?: (params: {
     email: string;
     password: string;
@@ -207,6 +218,7 @@ export interface AuthRouteServiceOverrides {
 }
 
 export interface AuthRouterOptions {
+  pool?: Pool;
   rateLimits?: {
     windowMs?: number;
     maxBuckets?: number;
@@ -270,6 +282,38 @@ export function createAuthRouterWithLimiters(
   const recordSecurityEvent =
     options?.authService?.recordSecurityEvent ?? captureAndRecordAuthSecurityEvent;
   const loadAccountSnapshot = options?.authService?.fetchAccountSnapshot ?? fetchAccountSnapshot;
+
+  async function queryDb<T extends QueryResultRow = QueryResultRow>(
+    text: string,
+    params?: unknown[]
+  ): Promise<QueryResult<T>> {
+    if (options?.pool) {
+      return options.pool.query<T>(text, params);
+    }
+    return dbQuery<T>(text, params);
+  }
+
+  async function runInTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    if (!options?.pool) {
+      return withTransaction(fn);
+    }
+    const client = await options.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackErr) {
+        console.error('Transaction rollback error:', rollbackErr);
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
 
   const registerLimiter = createRateLimiter({
     keyPrefix: 'auth:register',
@@ -350,10 +394,23 @@ export function createAuthRouterWithLimiters(
         return;
       }
 
-      const supabaseAdmin = getSupabaseAdminClient()!;
-      const supabaseAuth = getSupabaseAuthClient()!;
+      const createAuthUserFn =
+        options?.authService?.createAuthUser ??
+        ((params: {
+          email: string;
+          password: string;
+          email_confirm: boolean;
+          user_metadata: Record<string, unknown>;
+        }) => getSupabaseAdminClient()!.auth.admin.createUser(params));
+      const deleteAuthUserFn =
+        options?.authService?.deleteAuthUser ??
+        ((userId: string) => getSupabaseAdminClient()!.auth.admin.deleteUser(userId));
+      const signInFn =
+        options?.authService?.signInWithPassword ??
+        ((params: { email: string; password: string }) =>
+          getSupabaseAuthClient()!.auth.signInWithPassword(params));
 
-      const existing = await dbQuery<{ id: string }>(
+      const existing = await queryDb<{ id: string }>(
         'SELECT id FROM public.profiles WHERE LOWER(email) = LOWER($1) LIMIT 1',
         [cleanEmail]
       );
@@ -367,7 +424,7 @@ export function createAuthRouterWithLimiters(
       }
 
       if (normalizedPhone !== null) {
-        const existingPhone = await dbQuery<{ id: string }>(
+        const existingPhone = await queryDb<{ id: string }>(
           'SELECT id FROM public.profiles WHERE phone = $1 AND phone IS NOT NULL LIMIT 1',
           [normalizedPhone]
         );
@@ -383,7 +440,7 @@ export function createAuthRouterWithLimiters(
 
       let inviterUserId: string | null = null;
       if (normalizedReferralCode) {
-        const inviterRes = await dbQuery<{ id: string; account_status: AccountStatus }>(
+        const inviterRes = await queryDb<{ id: string; account_status: AccountStatus }>(
           `SELECT id, account_status
            FROM public.profiles
            WHERE UPPER(referral_code) = $1
@@ -402,7 +459,7 @@ export function createAuthRouterWithLimiters(
         inviterUserId = inviter.id;
       }
 
-      const createdAuth = await supabaseAdmin.auth.admin.createUser({
+      const createdAuth = await createAuthUserFn({
         email: cleanEmail,
         password,
         email_confirm: true,
@@ -430,7 +487,7 @@ export function createAuthRouterWithLimiters(
       const authUserId = createdAuth.data.user.id;
       if (inviterUserId && inviterUserId === authUserId) {
         try {
-          await supabaseAdmin.auth.admin.deleteUser(authUserId);
+          await deleteAuthUserFn(authUserId);
         } catch {
           // best-effort rollback
         }
@@ -446,7 +503,7 @@ export function createAuthRouterWithLimiters(
       const registrationIp = connectionContext.ipInfo.ip ?? null;
 
       try {
-        await withTransaction(async (client) => {
+        await runInTx(async (client) => {
           let publicUserId = generateCandidatePublicUserId();
           for (let i = 0; i < 5; i += 1) {
             const collision = await client.query(
@@ -483,7 +540,7 @@ export function createAuthRouterWithLimiters(
               referred_by_user_id,
               referred_at
             )
-            VALUES ($1, $2, $3, $4, $5, FALSE, 'active', 'not_submitted', $6, $7, $8, CASE WHEN $8 IS NOT NULL THEN NOW() ELSE NULL END)
+            VALUES ($1, $2, $3, $4, $5, FALSE, 'active', 'not_submitted', $6, $7, $8::uuid, CASE WHEN $8::uuid IS NOT NULL THEN NOW() ELSE NULL END)
             ON CONFLICT (id) DO NOTHING
             `,
             [
@@ -530,7 +587,7 @@ export function createAuthRouterWithLimiters(
         });
       } catch (dbErr) {
         try {
-          await supabaseAdmin.auth.admin.deleteUser(authUserId);
+          await deleteAuthUserFn(authUserId);
         } catch (cleanupErr) {
           console.error('Failed to roll back Supabase Auth user after DB error:', cleanupErr);
         }
@@ -558,7 +615,7 @@ export function createAuthRouterWithLimiters(
         return;
       }
 
-      const signIn = await supabaseAuth.auth.signInWithPassword({
+      const signIn = await signInFn({
         email: cleanEmail,
         password,
       });
@@ -567,9 +624,9 @@ export function createAuthRouterWithLimiters(
         setAuthCookies(req, res, signIn.data.session);
       }
 
-      const snapshot = await fetchAccountSnapshot(authUserId);
+      const snapshot = await loadAccountSnapshot(authUserId);
 
-      await captureAndRecordAuthSecurityEvent({
+      await recordSecurityEvent({
         req,
         eventType: 'register',
         userId: authUserId,

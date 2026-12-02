@@ -11,6 +11,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
+import type { Pool } from 'pg';
 import { createApiApp, type CreateApiAppOptions } from '../app';
 import {
   buildCanonicalRateLimitIdentifier,
@@ -1074,3 +1075,213 @@ test('L-5: inactive account login revokes temporary Supabase session, sets no co
     assert.deepEqual(pwSignOutCalls, [{ jwt: 'temp-verify-pw-jwt', scope: 'local' }]);
   });
 });
+
+test('Registration SQL regression (42P08): POST /api/auth/register explicitly casts $8::uuid and aligns all parameters with and without referral code', async () => {
+  const inviterId = '99999999-9999-4999-8999-999999999999';
+  const createdUsers: string[] = [];
+  let nextSeq = 1;
+
+  interface CapturedInsert {
+    sql: string;
+    params: unknown[];
+  }
+  const capturedProfileInserts: CapturedInsert[] = [];
+  const capturedQueries: Array<{ sql: string; params: unknown[] }> = [];
+
+  // Strict PostgreSQL parameter-inference guard: mirrors PG 42P08 when $N is used inside IS [NOT] NULL without ::type
+  function assertNoUntypedNullTestParams(sql: string) {
+    const bareNullTest = sql.match(/(\$[0-9]+)\s+IS\s+(?:NOT\s+)?NULL\b/i);
+    if (bareNullTest) {
+      const err = new Error(`could not determine data type of parameter ${bareNullTest[1]}`) as Error & {
+        code?: string;
+      };
+      err.code = '42P08';
+      throw err;
+    }
+  }
+
+  const runMockQuery = async (sql: string, params: unknown[] = []) => {
+    assertNoUntypedNullTestParams(sql);
+    capturedQueries.push({ sql, params });
+
+    if (/FROM public\.profiles WHERE LOWER\(email\)/i.test(sql)) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (/FROM public\.profiles WHERE phone = \$1/i.test(sql)) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (/SELECT id, account_status\s+FROM public\.profiles\s+WHERE UPPER\(referral_code\)/i.test(sql)) {
+      const code = String(params[0] ?? '').toUpperCase();
+      if (code === 'FD-INVITER1') {
+        return { rows: [{ id: inviterId, account_status: 'active' }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+    if (/SELECT 1 FROM public\.profiles WHERE public_user_id = \$1/i.test(sql)) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (/SELECT 1 FROM public\.profiles WHERE UPPER\(referral_code\) = \$1/i.test(sql)) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (/INSERT INTO public\.profiles\s*\(/i.test(sql)) {
+      capturedProfileInserts.push({ sql, params: [...params] });
+      return { rows: [], rowCount: 1 };
+    }
+    if (/FROM public\.profiles\s+WHERE id = ANY\(\$1::uuid\[\]\)/i.test(sql)) {
+      return {
+        rows: [
+          { id: inviterId, public_user_id: '100000000', account_status: 'active' },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (/FROM public\.referral_settings/i.test(sql)) {
+      return {
+        rows: [
+          {
+            is_enabled: true,
+            reward_asset: 'USDT',
+            reward_amount: '10',
+            qualifying_event: 'REGISTRATION',
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (/FROM public\.wallet_balances\s+WHERE user_id = \$1 AND asset_symbol = \$2/i.test(sql)) {
+      return { rows: [{ id: 'wb-1', available: '0' }], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  };
+
+  const mockPool = {
+    query: runMockQuery,
+    connect: async () => ({
+      query: runMockQuery,
+      release: () => undefined,
+    }),
+  } as unknown as Pool;
+
+  const profilesSnapshotMap = new Map<string, ReturnType<typeof makeProfile>>();
+
+  const { router } = createAuthRouterWithLimiters({
+    pool: mockPool,
+    rateLimits: { registerMax: 20 },
+    authService: {
+      isBackendReady: () => true,
+      createAuthUser: async ({ email, user_metadata }) => {
+        const id = `aaaaaaaa-aaaa-4aaa-8aaa-${String(nextSeq).padStart(12, '0')}`;
+        nextSeq += 1;
+        createdUsers.push(id);
+        profilesSnapshotMap.set(
+          id,
+          makeProfile({
+            id,
+            email,
+            full_name: String(user_metadata.full_name ?? 'New User'),
+            phone: typeof user_metadata.phone === 'string' ? user_metadata.phone : null,
+            preferred_language: String(user_metadata.preferred_language ?? 'English'),
+          })
+        );
+        return { data: { user: { id } }, error: null };
+      },
+      deleteAuthUser: async () => ({}),
+      signInWithPassword: async ({ email }) => ({
+        data: {
+          session: {
+            access_token: `access-${email}`,
+            refresh_token: `refresh-${email}`,
+            expires_in: 3600,
+          },
+          user: { id: createdUsers[createdUsers.length - 1] },
+        },
+        error: null,
+      }),
+      fetchAccountSnapshot: async (userId) => {
+        const p = profilesSnapshotMap.get(userId)!;
+        return {
+          profile: {
+            id: p.id,
+            publicUserId: p.public_user_id,
+            email: p.email,
+            fullName: p.full_name,
+            phone: p.phone,
+            twoFactorEnabled: false,
+            accountStatus: 'active',
+            kycStatus: 'not_submitted',
+            preferredLanguage: p.preferred_language,
+            referralCode: 'FD-NEWUSER1',
+            createdAt: p.created_at,
+          },
+          role: 'customer',
+          balances: [],
+        };
+      },
+      recordSecurityEvent: async () => undefined,
+    },
+  });
+
+  await withTestServer({ authRouter: router }, async (baseUrl) => {
+    // Case 1: Registration without referral code ($8 is null)
+    const noRefRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        Origin: baseUrl,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fullName: 'Alice NoRef',
+        email: 'Alice.NoRef@Example.com',
+        phone: '+14155550101',
+        password: 'Password123!',
+        preferredLanguage: 'French',
+      }),
+    });
+    assert.equal(noRefRes.status, 201);
+    assert.equal(capturedProfileInserts.length, 1);
+
+    const insert1 = capturedProfileInserts[0];
+    assert.match(insert1.sql, /VALUES \(\$1, \$2, \$3, \$4, \$5, FALSE, 'active', 'not_submitted', \$6, \$7, \$8::uuid, CASE WHEN \$8::uuid IS NOT NULL THEN NOW\(\) ELSE NULL END\)/);
+    assert.equal(insert1.params.length, 8);
+    assert.equal(insert1.params[0], createdUsers[0]); // $1 id
+    assert.match(String(insert1.params[1]), /^\d{9}$/); // $2 public_user_id
+    assert.equal(insert1.params[2], 'alice.noref@example.com'); // $3 email
+    assert.equal(insert1.params[3], 'Alice NoRef'); // $4 full_name
+    assert.equal(insert1.params[4], '+14155550101'); // $5 phone
+    assert.equal(insert1.params[5], 'French'); // $6 preferred_language
+    assert.match(String(insert1.params[6]), /^FD-[A-F0-9]{8}$/); // $7 referral_code
+    assert.equal(insert1.params[7], null); // $8 referred_by_user_id
+
+    // Case 2: Registration with referral code ($8 is inviter UUID)
+    const withRefRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        Origin: baseUrl,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fullName: 'Bob Invited',
+        email: 'bob.invited@example.com',
+        password: 'Password123!',
+        referralCode: 'fd-inviter1',
+      }),
+    });
+    assert.equal(withRefRes.status, 201);
+    assert.equal(capturedProfileInserts.length, 2);
+
+    const insert2 = capturedProfileInserts[1];
+    assert.equal(insert2.params.length, 8);
+    assert.equal(insert2.params[0], createdUsers[1]);
+    assert.equal(insert2.params[2], 'bob.invited@example.com');
+    assert.equal(insert2.params[3], 'Bob Invited');
+    assert.equal(insert2.params[4], null);
+    assert.equal(insert2.params[5], 'English');
+    assert.match(String(insert2.params[6]), /^FD-[A-F0-9]{8}$/);
+    assert.equal(insert2.params[7], inviterId);
+
+    // Ensure transaction committed and referral insert ran on Case 2
+    assert.ok(capturedQueries.some((q) => q.sql === 'COMMIT'));
+    assert.ok(capturedQueries.some((q) => /INSERT INTO public\.referrals/i.test(q.sql)));
+  });
+});
+

@@ -344,20 +344,6 @@ export const RegisterPage: React.FC = () => {
           />
         </div>
 
-        <div>
-          <label htmlFor="reg-ref" className="block text-sm font-medium mb-1.5">
-            Referral Code (Optional)
-          </label>
-          <input
-            id="reg-ref"
-            type="text"
-            value={referralCode}
-            onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
-            placeholder="Enter invitation code if referred"
-            className="w-full h-12 px-4 rounded-xl bg-[#F4F5F7] dark:bg-[#141518] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm uppercase focus:outline-none focus:border-[#004AE2]"
-          />
-        </div>
-
         {error && (
           <p role="alert" className="text-xs font-medium text-[#F0525E]">
             {error}
