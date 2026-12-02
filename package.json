@@ -12,6 +12,7 @@
     "lint": "tsc --noEmit",
     "test": "tsx --test server/*.test.ts server/*/*.test.ts src/*/*.test.ts",
     "verify:pg": "tsx server/verifyPostgresRuntime.ts",
+    "bootstrap:admin": "tsx server/bootstrapSuperAdmin.ts",
     "test:db:reset": "tsx server/testDbHarness.ts --reset --seed",
     "test:pg": "tsx --test server/pgWorkflow.integration.test.ts"
   },
