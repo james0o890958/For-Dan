@@ -87,7 +87,7 @@ export const NotificationsPage: React.FC = () => {
 
           <button
             type="button"
-            onClick={markAllNotificationsRead}
+            onClick={() => void markAllNotificationsRead()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#E8EAEE] dark:bg-[#242528] text-xs font-medium hover:opacity-90"
           >
             <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
@@ -108,7 +108,7 @@ export const NotificationsPage: React.FC = () => {
                   key={item.id}
                   type="button"
                   onClick={() => {
-                    markNotificationRead(item.id);
+                    void markNotificationRead(item.id);
                     setSelected({ ...item, isRead: true });
                   }}
                   className={`w-full text-left p-4 hover:bg-[#F4F5F7] dark:hover:bg-[#1A1B20] transition-colors ${
@@ -205,9 +205,9 @@ export const SettingsPage: React.FC = () => {
     );
   }
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = updateCustomerProfile({
+    const res = await updateCustomerProfile({
       fullName,
       phone,
       preferredLanguage: language,
@@ -322,8 +322,8 @@ export const SettingsPage: React.FC = () => {
               </Link>
               <button
                 type="button"
-                onClick={() => {
-                  const res = toggleTwoFactor(!currentProfile.twoFactorEnabled);
+                onClick={async () => {
+                  const res = await toggleTwoFactor(!currentProfile.twoFactorEnabled);
                   setTwoFaMsg(res.message);
                 }}
                 className="p-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] flex items-center justify-between gap-2"

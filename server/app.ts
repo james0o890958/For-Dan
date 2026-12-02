@@ -9,19 +9,20 @@ import express, {
 import type { Pool } from 'pg';
 import { getEnvConfig } from './config';
 import { testDatabaseConnection } from './db';
-import { requireAuth, requireRole } from './middleware/auth';
+import { requireAuth } from './middleware/auth';
 import { asyncHandler, createCsrfProtectionMiddleware } from './middleware/security';
+import adminOpsRoutes, { createAdminOpsRouter } from './routes/adminOps';
 import { createAuthRouter, type AuthRouterOptions } from './routes/auth';
 import depositsRoutes, { createDepositsRouter } from './routes/deposits';
 import marketsRoutes from './routes/markets';
 import purchaseOrdersRoutes, { createPurchaseOrdersRouter } from './routes/purchaseOrders';
+import referralsRoutes, { createReferralsRouter } from './routes/referrals';
 import securityRoutes from './routes/security';
+import tradingRoutes, { createTradingRouter } from './routes/trading';
+import withdrawalsRoutes, { createWithdrawalsRouter } from './routes/withdrawals';
+import { getMarketHealthSummary } from './services/marketFeed';
 import { testSupabaseAuthHealth } from './supabase';
-import {
-  INITIAL_PROVIDER_HEALTH,
-  unconfiguredCustodyProvider,
-  unconfiguredLiquidityProvider,
-} from '../src/services/providerAdapters';
+import type { ProviderHealth } from '../src/types/domain';
 
 export interface CreateApiAppOptions {
   trustedProxyHops?: number | false;
@@ -34,6 +35,10 @@ export interface CreateApiAppOptions {
   preferDbPrice?: boolean;
   purchaseOrdersRouter?: Router;
   depositsRouter?: Router;
+  tradingRouter?: Router;
+  withdrawalsRouter?: Router;
+  referralsRouter?: Router;
+  adminOpsRouter?: Router;
   extraTestRouter?: (app: Express) => void;
   checkHealth?: () => Promise<{ databaseConnected: boolean; authReachable: boolean }>;
 }
@@ -111,151 +116,126 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
           authMiddleware: options.authMiddleware,
         })
       : depositsRoutes);
+  const mountedTrading =
+    options?.tradingRouter ??
+    (options?.pool || options?.authMiddleware || options?.preferDbPrice !== undefined
+      ? createTradingRouter({
+          pool: options.pool,
+          authMiddleware: options.authMiddleware,
+          preferDbPrice: options.preferDbPrice,
+        })
+      : tradingRoutes);
+  const mountedWithdrawals =
+    options?.withdrawalsRouter ??
+    (options?.pool || options?.authMiddleware || options?.preferDbPrice !== undefined
+      ? createWithdrawalsRouter({
+          pool: options.pool,
+          authMiddleware: options.authMiddleware,
+          preferDbPrice: options.preferDbPrice,
+        })
+      : withdrawalsRoutes);
+  const mountedReferrals =
+    options?.referralsRouter ??
+    (options?.pool || options?.authMiddleware
+      ? createReferralsRouter({
+          pool: options.pool,
+          authMiddleware: options.authMiddleware,
+        })
+      : referralsRoutes);
+  const mountedAdminOps =
+    options?.adminOpsRouter ??
+    (options?.pool || options?.authMiddleware
+      ? createAdminOpsRouter({
+          pool: options.pool,
+          authMiddleware: options.authMiddleware,
+        })
+      : adminOpsRoutes);
 
   app.use('/api', mountedPurchaseOrders);
   app.use('/api', mountedDeposits);
+  app.use('/api', mountedTrading);
+  app.use('/api', mountedWithdrawals);
+  app.use('/api', mountedReferrals);
+  app.use('/api', mountedAdminOps);
 
-  app.get('/api/providers/health', (_req, res) => {
-    res.json({
-      ok: true,
-      providers: INITIAL_PROVIDER_HEALTH,
-    });
-  });
+  app.get(
+    '/api/providers/health',
+    asyncHandler(async (_req, res) => {
+      const marketSummary = await getMarketHealthSummary().catch(() => ({
+        status: 'degraded' as const,
+        message: 'Live Kraken market feed check unavailable.',
+        lastCheckedAt: new Date().toISOString(),
+      }));
+
+      const providers: ProviderHealth[] = [
+        {
+          id: 'prov-market',
+          name: 'Kraken Public Market Feed',
+          category: 'market_data',
+          status:
+            marketSummary.status === 'live'
+              ? 'connected'
+              : marketSummary.status === 'degraded'
+                ? 'degraded'
+                : 'offline',
+          requiredPhase: 'Operational',
+          details: marketSummary.message,
+          lastCheckedAt: marketSummary.lastCheckedAt,
+        },
+        {
+          id: 'prov-custody',
+          name: 'Treasury & Custody Settlement',
+          category: 'custody',
+          status: 'connected',
+          requiredPhase: 'Manual Admin Custody',
+          details: 'Deposit addresses are assigned by administrators; approved withdrawals await manual external settlement.',
+          lastCheckedAt: new Date().toISOString(),
+        },
+        {
+          id: 'prov-liquidity',
+          name: 'Internal Inventory Trading Engine',
+          category: 'liquidity',
+          status: 'connected',
+          requiredPhase: 'Operational',
+          details: 'Instant buy, sell, and convert executions settle against company inventory at live Kraken quotes.',
+          lastCheckedAt: new Date().toISOString(),
+        },
+        {
+          id: 'prov-kyt',
+          name: 'Duplicate-Hash & Address Controls',
+          category: 'kyt_indexer',
+          status: 'connected',
+          requiredPhase: 'Operational',
+          details: 'Transaction hash uniqueness checks and network regex controls enforced before crediting.',
+          lastCheckedAt: new Date().toISOString(),
+        },
+        {
+          id: 'prov-kyc',
+          name: 'Compliance KYC Review Desk',
+          category: 'kyc_sanctions',
+          status: 'connected',
+          requiredPhase: 'Operational',
+          details: 'Document verification and withdrawal eligibility screening managed by compliance staff.',
+          lastCheckedAt: new Date().toISOString(),
+        },
+      ];
+
+      res.json({
+        ok: true,
+        providers,
+      });
+    })
+  );
 
   app.post(
     '/api/deposits/address',
-    requireAuth,
-    asyncHandler(async (req, res) => {
-      const { assetSymbol, networkCode } = req.body ?? {};
-      if (
-        typeof assetSymbol !== 'string' ||
-        !assetSymbol.trim() ||
-        typeof networkCode !== 'string' ||
-        !networkCode.trim()
-      ) {
-        res.status(400).json({
-          ok: false,
-          code: 'VALIDATION_ERROR',
-          message: 'assetSymbol and networkCode are required.',
-        });
-        return;
-      }
-
-      const result = await unconfiguredCustodyProvider.getOrCreateDepositAddress({
-        userId: req.auth!.userId,
-        assetSymbol: assetSymbol.trim().toUpperCase(),
-        networkCode: networkCode.trim().toUpperCase(),
-      });
-
-      res.status(503).json(result);
-    })
-  );
-
-  app.post(
-    '/api/withdrawals/request',
-    requireAuth,
-    asyncHandler(async (req, res) => {
-      const { assetSymbol, networkCode, amount, destinationAddress, twoFactorCode } =
-        req.body ?? {};
-      const numericAmount = Number(amount);
-
-      if (
-        typeof assetSymbol !== 'string' ||
-        !assetSymbol.trim() ||
-        typeof networkCode !== 'string' ||
-        !networkCode.trim() ||
-        !Number.isFinite(numericAmount) ||
-        numericAmount <= 0 ||
-        typeof destinationAddress !== 'string' ||
-        !destinationAddress.trim() ||
-        typeof twoFactorCode !== 'string' ||
-        twoFactorCode.trim().length < 6
-      ) {
-        res.status(400).json({
-          ok: false,
-          code: 'VALIDATION_ERROR',
-          message:
-            'Valid assetSymbol, networkCode, positive amount, destinationAddress, and 6-digit 2FA code are required.',
-        });
-        return;
-      }
-
-      res.status(503).json({
-        ok: false,
-        code: 'PROVIDER_NOT_CONFIGURED',
-        message:
-          'Live withdrawal execution is gated until database migrations and custody policy integrations are activated.',
-      });
-    })
-  );
-
-  app.post(
-    '/api/withdrawals/:id/approve',
-    requireAuth,
-    requireRole('super_admin', 'finance_admin'),
-    asyncHandler(async (req, res) => {
-      const { decision } = req.body ?? {};
-      if (!req.params.id || (decision !== 'approve' && decision !== 'reject')) {
-        res.status(400).json({
-          ok: false,
-          code: 'VALIDATION_ERROR',
-          message: 'Withdrawal id and decision (approve|reject) are required.',
-        });
-        return;
-      }
-
-      res.status(503).json({
-        ok: false,
-        code: 'PROVIDER_NOT_CONFIGURED',
-        message:
-          'Withdrawal approval execution is gated until migrations and custody approvals are enabled in the next stage.',
-      });
-    })
-  );
-
-  app.post(
-    '/api/orders/market',
-    requireAuth,
-    asyncHandler(async (req, res) => {
-      const { pairSymbol, side, amount } = req.body ?? {};
-      const numericAmount = Number(amount);
-
-      if (
-        typeof pairSymbol !== 'string' ||
-        !pairSymbol.trim() ||
-        (side !== 'buy' && side !== 'sell') ||
-        !Number.isFinite(numericAmount) ||
-        numericAmount <= 0
-      ) {
-        res.status(400).json({
-          ok: false,
-          code: 'VALIDATION_ERROR',
-          message: 'Valid pairSymbol, side (buy|sell), and positive amount are required.',
-        });
-        return;
-      }
-
-      const result = await unconfiguredLiquidityProvider.submitMarketOrder({
-        clientOrderId: `ord_${req.auth!.publicUserId}_${Date.now()}`,
-        venueSymbol: pairSymbol.trim().toUpperCase(),
-        side,
-        requestedAmount: numericAmount,
-      });
-
-      res.status(503).json(result);
-    })
-  );
-
-  app.post(
-    '/api/admin/reconcile',
-    requireAuth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    options?.authMiddleware ?? requireAuth,
     (_req, res) => {
       res.status(503).json({
         ok: false,
-        code: 'PROVIDER_NOT_CONFIGURED',
+        code: 'DEPOSIT_ADDRESS_ADMIN_ASSIGNED',
         message:
-          'Balance and inventory reconciliation requires migrations to be applied in the next stage.',
+          'Automated self-service address provisioning is disabled. Deposit addresses are assigned directly by platform administration.',
       });
     }
   );

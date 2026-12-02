@@ -17,7 +17,10 @@ export const AdminAdjustmentsPage: React.FC = () => {
     manualPurchaseOrders,
     auditLogs,
     reconciliationRuns,
+    companyInventory,
+    inventoryMovements,
     createLedgerAdjustment,
+    adjustCompanyInventory,
     runBalanceReconciliation,
   } = useAppState();
 
@@ -31,6 +34,15 @@ export const AdminAdjustmentsPage: React.FC = () => {
   const [summaryNote, setSummaryNote] = useState('');
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [invAsset, setInvAsset] = useState('USDT');
+  const [invDirection, setInvDirection] = useState<'credit' | 'debit' | 'config_only'>('credit');
+  const [invAmount, setInvAmount] = useState('');
+  const [invMinThreshold, setInvMinThreshold] = useState('');
+  const [invTradingEnabled, setInvTradingEnabled] = useState(true);
+  const [invNote, setInvNote] = useState('');
+  const [invFeedback, setInvFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [invSubmitting, setInvSubmitting] = useState(false);
 
   const matchedCustomer = useMemo(
     () => customerProfiles.find((c) => c.publicUserId === publicUserId.trim()) ?? null,
@@ -116,8 +128,8 @@ export const AdminAdjustmentsPage: React.FC = () => {
     setConfirmOpen(true);
   };
 
-  const handleConfirmAdjustment = () => {
-    const res = createLedgerAdjustment({
+  const handleConfirmAdjustment = async () => {
+    const res = await createLedgerAdjustment({
       publicUserId,
       assetSymbol,
       direction,
@@ -133,6 +145,42 @@ export const AdminAdjustmentsPage: React.FC = () => {
       setAmount('');
       setReversalOfTxId('');
       setSummaryNote('');
+    }
+  };
+
+  const handleInventorySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!invNote.trim()) {
+      setInvFeedback({ ok: false, text: 'Enter an operational justification note for inventory updates.' });
+      return;
+    }
+    const parsedAmt = invDirection === 'config_only' ? undefined : Number(invAmount);
+    if (invDirection !== 'config_only' && (!Number.isFinite(parsedAmt) || (parsedAmt ?? 0) <= 0)) {
+      setInvFeedback({ ok: false, text: 'Inventory credit/debit amount must be positive.' });
+      return;
+    }
+    const parsedThreshold = invMinThreshold.trim() !== '' ? Number(invMinThreshold) : undefined;
+    if (parsedThreshold !== undefined && (!Number.isFinite(parsedThreshold) || parsedThreshold < 0)) {
+      setInvFeedback({ ok: false, text: 'Minimum threshold cannot be negative.' });
+      return;
+    }
+    setInvSubmitting(true);
+    try {
+      const res = await adjustCompanyInventory({
+        assetSymbol: invAsset,
+        direction: invDirection,
+        amount: parsedAmt,
+        minThreshold: parsedThreshold,
+        tradingEnabled: invTradingEnabled,
+        note: invNote.trim(),
+      });
+      setInvFeedback({ ok: res.ok, text: res.message });
+      if (res.ok) {
+        setInvAmount('');
+        setInvNote('');
+      }
+    } finally {
+      setInvSubmitting(false);
     }
   };
 
@@ -180,8 +228,8 @@ export const AdminAdjustmentsPage: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => {
-                const res = runBalanceReconciliation();
+              onClick={async () => {
+                const res = await runBalanceReconciliation();
                 setFeedback({ ok: res.ok, text: res.message });
               }}
               className="px-4 py-2 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
@@ -471,6 +519,218 @@ export const AdminAdjustmentsPage: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {/* Company Inventory Desk */}
+        <section className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-5 space-y-5">
+          <div>
+            <h2 className="text-base font-semibold">Company Trading Inventory</h2>
+            <p className="mt-1 text-xs text-[#686D76] dark:text-[#7E828A]">
+              Manage treasury liquidity balances backing instant Buy, Sell, and Convert desk fills. Every change appends an immutable inventory movement entry.
+            </p>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="bg-[#E8EAEE] dark:bg-[#262629] text-left text-xs text-[#686D76] dark:text-[#7E828A]">
+                  <th className="py-2.5 px-3.5 font-medium">Asset</th>
+                  <th className="py-2.5 px-3.5 font-medium text-right">Available</th>
+                  <th className="py-2.5 px-3.5 font-medium text-right">Reserved</th>
+                  <th className="py-2.5 px-3.5 font-medium text-right">Committed</th>
+                  <th className="py-2.5 px-3.5 font-medium text-right">Min Threshold</th>
+                  <th className="py-2.5 px-3.5 font-medium text-center">Trading Desk</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23] font-mono-num">
+                {companyInventory.map((inv) => {
+                  const lowInventory = inv.availableAmount <= inv.minThreshold;
+                  return (
+                    <tr key={inv.id}>
+                      <td className="py-2.5 px-3.5 font-sans font-semibold">{inv.assetSymbol}</td>
+                      <td className={`py-2.5 px-3.5 text-right font-semibold ${lowInventory ? 'text-[#D97706]' : ''}`}>
+                        {formatQty(inv.availableAmount)}
+                      </td>
+                      <td className="py-2.5 px-3.5 text-right">{formatQty(inv.reservedAmount)}</td>
+                      <td className="py-2.5 px-3.5 text-right">{formatQty(inv.committedAmount)}</td>
+                      <td className="py-2.5 px-3.5 text-right">{formatQty(inv.minThreshold)}</td>
+                      <td className="py-2.5 px-3.5 text-center font-sans">
+                        <span
+                          className={`inline-block px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                            inv.tradingEnabled
+                              ? 'bg-[#10C478]/15 text-[#10C478]'
+                              : 'bg-[#F0525E]/15 text-[#F0525E]'
+                          }`}
+                        >
+                          {inv.tradingEnabled ? 'Enabled' : 'Paused'}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {companyInventory.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="py-4 px-3.5 text-center font-sans text-[#686D76]">
+                      No company inventory records loaded.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start pt-2 border-t border-[#E2E4E9] dark:border-[#22242A]">
+            <form onSubmit={handleInventorySubmit} className="lg:col-span-6 space-y-3">
+              <h3 className="text-sm font-semibold">Adjust Treasury Inventory / Controls</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label htmlFor="inv-asset" className="block text-xs font-medium mb-1">
+                    Asset
+                  </label>
+                  <select
+                    id="inv-asset"
+                    value={invAsset}
+                    onChange={(e) => {
+                      const sym = e.target.value;
+                      setInvAsset(sym);
+                      const row = companyInventory.find((i) => i.assetSymbol === sym);
+                      if (row) {
+                        setInvTradingEnabled(row.tradingEnabled);
+                        setInvMinThreshold(String(row.minThreshold));
+                      }
+                    }}
+                    className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs"
+                  >
+                    {assets.map((a) => (
+                      <option key={a.id} value={a.symbol}>
+                        {a.symbol}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="inv-dir" className="block text-xs font-medium mb-1">
+                    Action
+                  </label>
+                  <select
+                    id="inv-dir"
+                    value={invDirection}
+                    onChange={(e) =>
+                      setInvDirection(e.target.value as 'credit' | 'debit' | 'config_only')
+                    }
+                    className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs"
+                  >
+                    <option value="credit">Credit Inventory (+)</option>
+                    <option value="debit">Debit Inventory (-)</option>
+                    <option value="config_only">Update Threshold / Toggle</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="inv-amt" className="block text-xs font-medium mb-1">
+                    Amount ({invAsset})
+                  </label>
+                  <input
+                    id="inv-amt"
+                    type="number"
+                    min="0"
+                    step="any"
+                    disabled={invDirection === 'config_only'}
+                    value={invAmount}
+                    onChange={(e) => setInvAmount(e.target.value)}
+                    placeholder={invDirection === 'config_only' ? 'N/A' : '0.00'}
+                    className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs disabled:opacity-50"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                <div>
+                  <label htmlFor="inv-thresh" className="block text-xs font-medium mb-1">
+                    Low Inventory Threshold (Optional)
+                  </label>
+                  <input
+                    id="inv-thresh"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={invMinThreshold}
+                    onChange={(e) => setInvMinThreshold(e.target.value)}
+                    placeholder="Leave blank to keep current"
+                    className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs"
+                  />
+                </div>
+                <label className="flex items-center gap-2 h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={invTradingEnabled}
+                    onChange={(e) => setInvTradingEnabled(e.target.checked)}
+                    className="w-4 h-4 accent-[#004AE2]"
+                  />
+                  <span>Enable Trading Desk for {invAsset}</span>
+                </label>
+              </div>
+
+              <div>
+                <label htmlFor="inv-note" className="block text-xs font-medium mb-1">
+                  Operational Justification Note
+                </label>
+                <input
+                  id="inv-note"
+                  type="text"
+                  value={invNote}
+                  onChange={(e) => setInvNote(e.target.value)}
+                  placeholder="e.g. Treasury rebalance or liquidity top-up"
+                  className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs"
+                />
+              </div>
+
+              {invFeedback && (
+                <p
+                  role="status"
+                  className={`text-xs font-medium ${invFeedback.ok ? 'text-[#10C478]' : 'text-[#F0525E]'}`}
+                >
+                  {invFeedback.text}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={invSubmitting}
+                className="px-5 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-50"
+              >
+                {invSubmitting ? 'Updating...' : 'Apply Inventory Update'}
+              </button>
+            </form>
+
+            <div className="lg:col-span-6 space-y-2">
+              <h3 className="text-sm font-semibold">Recent Inventory Movements</h3>
+              {inventoryMovements.length === 0 ? (
+                <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
+                  No inventory movements recorded yet.
+                </p>
+              ) : (
+                <div className="max-h-64 overflow-y-auto divide-y divide-[#E2E4E9] dark:divide-[#1E1F23] rounded-xl border border-[#E2E4E9] dark:border-[#22242A]">
+                  {inventoryMovements.slice(0, 12).map((m) => (
+                    <div key={m.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0">
+                        <p className="font-semibold uppercase text-[11px]">
+                          {m.assetSymbol} · {m.movementType.replace(/_/g, ' ')}
+                        </p>
+                        <p className="text-[#686D76] dark:text-[#7E828A] truncate">{m.summary}</p>
+                      </div>
+                      <div className="text-right font-mono-num shrink-0">
+                        <p className={`font-bold ${m.deltaAmount >= 0 ? 'text-[#10C478]' : 'text-[#F0525E]'}`}>
+                          {m.deltaAmount >= 0 ? '+' : ''}
+                          {formatQty(m.deltaAmount)}
+                        </p>
+                        <p className="text-[11px] text-[#686D76]">Bal: {formatQty(m.balanceAfter)}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
       </div>
 
       <ConfirmDialog

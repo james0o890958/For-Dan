@@ -21,8 +21,8 @@ export const AdminKycPage: React.FC = () => {
     [kycSubmissions]
   );
 
-  const handleDecision = (id: string, decision: 'approved' | 'rejected') => {
-    const res = reviewKyc(id, decision, rejectionReasons[id]);
+  const handleDecision = async (id: string, decision: 'approved' | 'rejected') => {
+    const res = await reviewKyc(id, decision, rejectionReasons[id]);
     setFeedback({ ok: res.ok, text: res.message });
   };
 

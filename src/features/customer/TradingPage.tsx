@@ -3,16 +3,20 @@ import { useLocation, useSearchParams } from 'react-router-dom';
 import { CustomerLayout } from '../../components/layout/CustomerLayout';
 import { MarketPairHeader } from '../../components/trading/MarketPairHeader';
 import { ManualPurchasePaymentModal } from '../../components/trading/ManualPurchasePaymentModal';
-import { OrderEntryPanel } from '../../components/trading/OrderEntryPanel';
+import {
+  OrderEntryPanel,
+  type BuySettlementMethod,
+  type TradingTicketMode,
+} from '../../components/trading/OrderEntryPanel';
 import { OrderPreviewModal } from '../../components/trading/OrderPreviewModal';
 import { EmptyState } from '../../components/ui/CommonPrimitives';
 import { OrderBook } from '../../components/ui/OrderBook';
 import { PriceChart } from '../../components/ui/PriceChart';
 import { TradeHistoryPanel } from '../../components/ui/TradeHistoryPanel';
 import { useAppState } from '../../context/AppStateContext';
-import type { TradeSide } from '../../types/domain';
+import type { MarketPrice, PriceQuoteRecord, TradeSide } from '../../types/domain';
 import { calculateManualPurchaseQuote } from '../../utils/manualPurchaseEngine';
-import { REFERENCE_MARKET_QUOTES } from '../../utils/overviewModel';
+import { roundAmount } from '../../utils/tradingMath';
 import {
   computeAllocationShortcut,
   evaluateTradingOrder,
@@ -25,6 +29,7 @@ import {
 interface TradeRouteState {
   selectedPair?: string;
   side?: TradeSide;
+  mode?: TradingTicketMode;
 }
 
 export const TradingPage: React.FC = () => {
@@ -34,9 +39,14 @@ export const TradingPage: React.FC = () => {
 
   const queryPair = searchParams.get('pair');
   const querySide = searchParams.get('side');
+  const queryMode = searchParams.get('mode');
   const initialPair = (queryPair || routeState?.selectedPair || 'BTC/USDT').toUpperCase();
   const initialSide: TradeSide =
     querySide === 'sell' || (!querySide && routeState?.side === 'sell') ? 'sell' : 'buy';
+  const initialTicketMode: TradingTicketMode =
+    queryMode === 'convert' || routeState?.mode === 'convert'
+      ? 'convert'
+      : initialSide;
 
   const {
     currentProfile,
@@ -57,11 +67,21 @@ export const TradingPage: React.FC = () => {
     currentUserOrders,
     currentUserManualPurchaseOrders,
     currentUserTrades,
-    submitSpotOrder,
+    currentUserConversions,
+    requestTradeQuote,
+    executeTradeQuote,
     createManualPurchaseOrder,
     submitManualPurchasePaymentDetails,
     cancelManualPurchaseOrder,
   } = useAppState();
+
+  const enabledAssets = useMemo(
+    () =>
+      assets
+        .filter((a) => a.isEnabled)
+        .sort((a, b) => a.sortOrder - b.sortOrder),
+    [assets]
+  );
 
   const enabledPairs = useMemo(
     () =>
@@ -74,9 +94,9 @@ export const TradingPage: React.FC = () => {
   );
 
   const [selectedPairSymbol, setSelectedPairSymbol] = useState<string>(initialPair);
-  const [side, setSide] = useState<TradeSide>(initialSide);
-  const [orderType, setOrderType] = useState<OrderEntryType>('limit');
-  const [stopPriceInput, setStopPriceInput] = useState<string>('');
+  const [ticketMode, setTicketMode] = useState<TradingTicketMode>(initialTicketMode);
+  const [buyMethod, setBuyMethod] = useState<BuySettlementMethod>('instant');
+  const [orderType, setOrderType] = useState<OrderEntryType>('market');
   const [priceInput, setPriceInput] = useState<string>('');
   const [quantityInput, setQuantityInput] = useState<string>('');
   const [totalInput, setTotalInput] = useState<string>('');
@@ -85,12 +105,28 @@ export const TradingPage: React.FC = () => {
   const [selectedReceivingAddressId, setSelectedReceivingAddressId] = useState<string>(
     activeReceivingAddresses[0]?.id ?? ''
   );
-  const [activeManualOrderId, setActiveManualOrderId] = useState<string | null>(null);
+
+  // Convert state
+  const [convertFromAsset, setConvertFromAsset] = useState<string>('USDT');
+  const [convertToAsset, setConvertToAsset] = useState<string>('BTC');
+  const [convertAmountInput, setConvertAmountInput] = useState<string>('');
+
+  // Quote & modal state
   const [previewOpen, setPreviewOpen] = useState<boolean>(false);
+  const [previewMode, setPreviewMode] = useState<'instant_quote' | 'external_buy'>('instant_quote');
+  const [activeQuote, setActiveQuote] = useState<PriceQuoteRecord | null>(null);
+  const [quoteIdempotencyKey, setQuoteIdempotencyKey] = useState<string>('');
+  const [quoteLoading, setQuoteLoading] = useState<boolean>(false);
+  const [quoteError, setQuoteError] = useState<string | null>(null);
+  const [activeManualOrderId, setActiveManualOrderId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const priceSourceRef = useRef<'none' | 'reference' | 'live' | 'user'>('none');
+  const side: TradeSide = ticketMode === 'sell' ? 'sell' : 'buy';
+  const effectiveOrderType: OrderEntryType =
+    ticketMode === 'buy' && buyMethod === 'external' ? orderType : 'market';
+
+  const priceSourceRef = useRef<'none' | 'live' | 'user'>('none');
   const prevPairRef = useRef<string>(initialPair);
 
   useEffect(() => {
@@ -109,36 +145,56 @@ export const TradingPage: React.FC = () => {
     if (targetPair) {
       setSelectedPairSymbol(targetPair.toUpperCase());
     }
+    const targetMode = searchParams.get('mode') || routeState?.mode;
     const targetSide = searchParams.get('side') || routeState?.side;
-    if (targetSide === 'buy' || targetSide === 'sell') {
-      setSide(targetSide);
+    if (targetMode === 'convert') {
+      setTicketMode('convert');
+    } else if (targetSide === 'buy' || targetSide === 'sell') {
+      setTicketMode(targetSide);
     }
   }, [searchParams, routeState]);
 
+  // Keep convert asset choices synced with enabled assets
+  useEffect(() => {
+    if (enabledAssets.length < 2) return;
+    if (!enabledAssets.some((a) => a.symbol === convertFromAsset)) {
+      setConvertFromAsset(enabledAssets[0].symbol);
+    }
+    if (
+      !enabledAssets.some((a) => a.symbol === convertToAsset) ||
+      convertToAsset === convertFromAsset
+    ) {
+      const nextTo = enabledAssets.find((a) => a.symbol !== convertFromAsset);
+      if (nextTo) setConvertToAsset(nextTo.symbol);
+    }
+  }, [enabledAssets, convertFromAsset, convertToAsset]);
+
   const activePair =
     enabledPairs.find((p) => p.symbol === selectedPairSymbol) ?? enabledPairs[0] ?? null;
-  const activeMarket = activePair
-    ? marketPrices.find((m) => m.symbol === activePair.symbol)
+
+  const activeMarket: MarketPrice | undefined = activePair
+    ? marketPrices.find((m) => m.symbol === activePair.symbol) ?? {
+        symbol: activePair.symbol,
+        price: 0,
+        change24hPct: 0,
+        high24h: 0,
+        low24h: 0,
+        volume24h: 0,
+        dataStatus: 'unavailable',
+        updatedAt: '',
+        candles: [],
+      }
     : undefined;
 
-  const refQuote = activePair ? REFERENCE_MARKET_QUOTES[activePair.symbol] : undefined;
   const hasLiveMarketQuote = Boolean(activeMarket && activeMarket.price > 0);
-  const effectiveMarketPrice = hasLiveMarketQuote
-    ? activeMarket!.price
-    : (refQuote?.price ?? 0);
+  const effectiveMarketPrice = hasLiveMarketQuote ? activeMarket!.price : 0;
 
-  // Reset form fields cleanly when pair changes; prefill/upgrade limit price when live quote arrives
   useEffect(() => {
     if (!activePair) return;
     if (prevPairRef.current !== activePair.symbol) {
       prevPairRef.current = activePair.symbol;
-      priceSourceRef.current = hasLiveMarketQuote
-        ? 'live'
-        : effectiveMarketPrice > 0
-          ? 'reference'
-          : 'none';
+      priceSourceRef.current = hasLiveMarketQuote ? 'live' : 'none';
       setBookPriceApplied(null);
-      setStopPriceInput('');
       setQuantityInput('');
       setTotalInput('');
       setFeedback(null);
@@ -146,14 +202,29 @@ export const TradingPage: React.FC = () => {
       return;
     }
 
-    if (hasLiveMarketQuote && (priceSourceRef.current === 'none' || priceSourceRef.current === 'reference')) {
+    if (hasLiveMarketQuote && priceSourceRef.current === 'none') {
       priceSourceRef.current = 'live';
       setPriceInput(formatEditablePrice(activeMarket!.price));
-    } else if (priceSourceRef.current === 'none' && effectiveMarketPrice > 0 && priceInput === '') {
-      priceSourceRef.current = 'reference';
-      setPriceInput(formatEditablePrice(effectiveMarketPrice));
     }
-  }, [activePair, activeMarket, hasLiveMarketQuote, effectiveMarketPrice, priceInput]);
+  }, [activePair, activeMarket, hasLiveMarketQuote, effectiveMarketPrice]);
+
+  // Indicative cross rate for Convert tab using live prices only
+  const { convertEstimatedRate, convertEstimatedTo } = useMemo(() => {
+    const getUsdtPrice = (sym: string): number | null => {
+      if (sym === 'USDT') return 1;
+      const m = marketPrices.find((item) => item.symbol === `${sym}/USDT`);
+      return m && m.price > 0 ? m.price : null;
+    };
+    const fromUsdt = getUsdtPrice(convertFromAsset);
+    const toUsdt = getUsdtPrice(convertToAsset);
+    if (!fromUsdt || !toUsdt || toUsdt <= 0) {
+      return { convertEstimatedRate: null, convertEstimatedTo: null };
+    }
+    const rate = fromUsdt / toUsdt;
+    const amt = Number(convertAmountInput);
+    const est = Number.isFinite(amt) && amt > 0 ? roundAmount(amt * rate * 0.997, 8) : null;
+    return { convertEstimatedRate: rate, convertEstimatedTo: est };
+  }, [marketPrices, convertFromAsset, convertToAsset, convertAmountInput]);
 
   if (!activePair || !activeMarket) {
     return (
@@ -175,17 +246,19 @@ export const TradingPage: React.FC = () => {
   const baseBalanceRow = currentUserBalances.find((b) => b.assetSymbol === activePair.baseAsset);
   const baseBalance = baseBalanceRow?.available ?? 0;
   const baseReserved = baseBalanceRow?.reserved ?? 0;
+  const convertAvailableFrom =
+    currentUserBalances.find((b) => b.assetSymbol === convertFromAsset)?.available ?? 0;
 
   const evaluation = evaluateTradingOrder({
     side,
-    orderType,
-    stopPriceInput,
+    orderType: effectiveOrderType,
+    stopPriceInput: '',
     priceInput,
     quantityInput,
     totalInput,
     lastEditedField,
     marketPrice: activeMarket.price,
-    referencePrice: refQuote?.price ?? 0,
+    referencePrice: 0,
     feeRate: activePair.feeRate,
     minOrderUsdt: activePair.minOrderUsdt,
     availableUsdt: usdtBalance,
@@ -219,13 +292,12 @@ export const TradingPage: React.FC = () => {
 
   const manualPurchaseQuote = calculateManualPurchaseQuote({
     side,
-    orderType:
-      orderType === 'limit' ? 'LIMIT' : orderType === 'stop_limit' ? 'stop_limit' : 'MARKET',
+    orderType: effectiveOrderType === 'limit' ? 'LIMIT' : 'MARKET',
     pair: activePair,
     baseAsset: baseAssetMeta,
     quoteAsset: quoteAssetMeta,
     requestedQuoteAmount: requestedManualQuoteAmount,
-    limitPrice: orderType === 'limit' ? Number(priceInput) : null,
+    limitPrice: effectiveOrderType === 'limit' ? Number(priceInput) : null,
     referenceMarketPrice: effectiveMarketPrice,
     accountStatus: currentProfile?.accountStatus ?? 'active',
     kycStatus: currentProfile?.kycStatus ?? 'not_submitted',
@@ -249,17 +321,32 @@ export const TradingPage: React.FC = () => {
     );
   };
 
-  const handleChangeSide = (nextSide: TradeSide) => {
-    setSide(nextSide);
+  const handleChangeTicketMode = (nextMode: TradingTicketMode) => {
+    setTicketMode(nextMode);
+    setFeedback(null);
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
-        next.set('side', nextSide);
+        if (nextMode === 'convert') {
+          next.set('mode', 'convert');
+          next.delete('side');
+        } else {
+          next.delete('mode');
+          next.set('side', nextMode);
+        }
         return next;
       },
       { replace: true }
     );
+  };
+
+  const handleChangeBuyMethod = (nextMethod: BuySettlementMethod) => {
+    setBuyMethod(nextMethod);
     setFeedback(null);
+    if (nextMethod === 'instant') {
+      setOrderType('market');
+      syncWithPrice(effectiveMarketPrice);
+    }
   };
 
   const syncWithPrice = (nextUnitPrice: number, fieldPreference = lastEditedField) => {
@@ -287,7 +374,7 @@ export const TradingPage: React.FC = () => {
           ? currentParsed
           : effectiveMarketPrice;
       if ((!Number.isFinite(currentParsed) || currentParsed <= 0) && effectiveMarketPrice > 0) {
-        priceSourceRef.current = hasLiveMarketQuote ? 'live' : 'reference';
+        priceSourceRef.current = 'live';
         setPriceInput(formatEditablePrice(effectiveMarketPrice));
       }
       syncWithPrice(priceToUse);
@@ -307,7 +394,7 @@ export const TradingPage: React.FC = () => {
 
   const handleFillMarketPrice = () => {
     if (effectiveMarketPrice <= 0) return;
-    priceSourceRef.current = hasLiveMarketQuote ? 'live' : 'reference';
+    priceSourceRef.current = 'live';
     setBookPriceApplied(null);
     setPriceInput(formatEditablePrice(effectiveMarketPrice));
     syncWithPrice(effectiveMarketPrice);
@@ -316,7 +403,7 @@ export const TradingPage: React.FC = () => {
   const handleResetBookPrice = () => {
     setBookPriceApplied(null);
     if (effectiveMarketPrice > 0) {
-      priceSourceRef.current = hasLiveMarketQuote ? 'live' : 'reference';
+      priceSourceRef.current = 'live';
       setPriceInput(formatEditablePrice(effectiveMarketPrice));
       syncWithPrice(effectiveMarketPrice);
     }
@@ -325,10 +412,10 @@ export const TradingPage: React.FC = () => {
   const handleSelectOrderBookPrice = (price: number, suggestedSide: TradeSide) => {
     priceSourceRef.current = 'user';
     setBookPriceApplied(price);
-    if (orderType === 'market') {
+    setTicketMode(suggestedSide);
+    if (suggestedSide === 'buy' && buyMethod === 'external') {
       setOrderType('limit');
     }
-    setSide(suggestedSide);
     setPriceInput(formatEditablePrice(price));
     syncWithPrice(price);
     setFeedback(null);
@@ -344,7 +431,7 @@ export const TradingPage: React.FC = () => {
     }
     const qty = Number(raw);
     const unitPrice =
-      orderType === 'market'
+      effectiveOrderType === 'market'
         ? effectiveMarketPrice
         : Number(priceInput) > 0
           ? Number(priceInput)
@@ -363,7 +450,7 @@ export const TradingPage: React.FC = () => {
     }
     const totalUsdt = Number(raw);
     const unitPrice =
-      orderType === 'market'
+      effectiveOrderType === 'market'
         ? effectiveMarketPrice
         : Number(priceInput) > 0
           ? Number(priceInput)
@@ -373,7 +460,8 @@ export const TradingPage: React.FC = () => {
   };
 
   const handleApplyPercentage = (pct: number) => {
-    const unitPrice = evaluation.effectivePrice > 0 ? evaluation.effectivePrice : effectiveMarketPrice;
+    const unitPrice =
+      evaluation.effectivePrice > 0 ? evaluation.effectivePrice : effectiveMarketPrice;
     const res = computeAllocationShortcut({
       side,
       pct,
@@ -388,20 +476,80 @@ export const TradingPage: React.FC = () => {
     setFeedback(null);
   };
 
-  const handleConfirmOrder = async () => {
-    if (!evaluation.canSubmitOrder) return;
+  const handleApplyConvertPercentage = (pct: number) => {
+    if (convertAvailableFrom <= 0) return;
+    const raw = roundAmount(convertAvailableFrom * pct, 6);
+    setConvertAmountInput(raw > 0 ? String(raw) : '');
+    setFeedback(null);
+  };
+
+  const handleSwapConvertAssets = () => {
+    setConvertFromAsset(convertToAsset);
+    setConvertToAsset(convertFromAsset);
+    setFeedback(null);
+  };
+
+  const fetchServerQuote = async () => {
+    setQuoteLoading(true);
+    setQuoteError(null);
+    const isConvert = ticketMode === 'convert';
+    const res = await requestTradeQuote(
+      isConvert
+        ? {
+            kind: 'convert',
+            fromAsset: convertFromAsset,
+            toAsset: convertToAsset,
+            amount: Number(convertAmountInput),
+          }
+        : {
+            kind: side,
+            pairSymbol: activePair.symbol,
+            amount: evaluation.submitAmountInput,
+          }
+    );
+    setQuoteLoading(false);
+    if (!res.ok || !res.quote) {
+      setActiveQuote(null);
+      setQuoteError(res.message);
+      return;
+    }
+    setActiveQuote(res.quote);
+    setQuoteIdempotencyKey(`exec-${res.quote.id}`);
+  };
+
+  const handleOpenPreview = () => {
+    setFeedback(null);
+    if (ticketMode === 'buy' && buyMethod === 'external') {
+      setPreviewMode('external_buy');
+      setPreviewOpen(true);
+      return;
+    }
+    setPreviewMode('instant_quote');
+    setActiveQuote(null);
+    setQuoteError(null);
+    setPreviewOpen(true);
+    void fetchServerQuote();
+  };
+
+  const handleConfirmInstantQuote = async () => {
+    if (!activeQuote) return;
     setSubmitting(true);
-    const res = await submitSpotOrder({
-      pairSymbol: activePair.symbol,
-      side,
-      amountInput: evaluation.submitAmountInput,
-      orderType: orderType === 'limit' ? 'LIMIT' : 'MARKET',
-      limitPrice: orderType === 'limit' ? evaluation.effectivePrice : undefined,
+    const res = await executeTradeQuote({
+      quoteId: activeQuote.id,
+      amount: activeQuote.fromAmount,
+      idempotencyKey: quoteIdempotencyKey || `exec-${activeQuote.id}`,
     });
     setSubmitting(false);
+    if (!res.ok) {
+      setQuoteError(res.message);
+      return;
+    }
     setPreviewOpen(false);
-    setFeedback({ ok: res.ok, text: res.message });
-    if (res.ok) {
+    setActiveQuote(null);
+    setFeedback({ ok: true, text: res.message });
+    if (ticketMode === 'convert') {
+      setConvertAmountInput('');
+    } else {
       setQuantityInput('');
       setTotalInput('');
     }
@@ -423,9 +571,9 @@ export const TradingPage: React.FC = () => {
     setSubmitting(true);
     const res = await createManualPurchaseOrder({
       pairSymbol: activePair.symbol,
-      orderType: orderType === 'limit' ? 'LIMIT' : 'MARKET',
+      orderType: effectiveOrderType === 'limit' ? 'LIMIT' : 'MARKET',
       requestedQuoteAmount: manualPurchaseQuote.requestedQuoteAmount,
-      limitPrice: orderType === 'limit' ? manualPurchaseQuote.limitPrice : null,
+      limitPrice: effectiveOrderType === 'limit' ? manualPurchaseQuote.limitPrice : null,
       receivingAddressId: selectedReceivingAddress.id,
     });
     setSubmitting(false);
@@ -468,9 +616,9 @@ export const TradingPage: React.FC = () => {
               candles={activeMarket.candles}
               currentPrice={activeMarket.price}
               changePct={activeMarket.change24hPct}
-              allowIllustrativeFallback={true}
-              fallbackReferencePrice={refQuote?.price ?? 0}
-              fallbackChangePct={refQuote?.change24hPct ?? 0}
+              allowIllustrativeFallback={false}
+              fallbackReferencePrice={0}
+              fallbackChangePct={0}
             />
           </div>
 
@@ -484,17 +632,19 @@ export const TradingPage: React.FC = () => {
 
           <div className="md:col-span-1 lg:col-span-3">
             <OrderEntryPanel
+              ticketMode={ticketMode}
+              buyMethod={buyMethod}
               activePair={activePair}
+              enabledAssets={enabledAssets}
               side={side}
-              orderType={orderType}
-              stopPriceInput={stopPriceInput}
+              orderType={effectiveOrderType}
               priceInput={priceInput}
               quantityInput={quantityInput}
               totalInput={totalInput}
               bookPriceApplied={bookPriceApplied}
               effectiveMarketPrice={effectiveMarketPrice}
-              usingReferenceFallback={evaluation.usingReferenceFallback}
               isAuthenticated={Boolean(currentProfile)}
+              accountStatus={currentProfile?.accountStatus ?? 'active'}
               availableUsdt={usdtBalance}
               reservedUsdt={usdtReserved}
               availableBase={baseBalance}
@@ -503,14 +653,18 @@ export const TradingPage: React.FC = () => {
               activeReceivingAddresses={activeReceivingAddresses}
               selectedReceivingAddressId={selectedReceivingAddressId}
               manualPurchaseQuote={manualPurchaseQuote}
+              convertFromAsset={convertFromAsset}
+              convertToAsset={convertToAsset}
+              convertAmountInput={convertAmountInput}
+              convertAvailableFrom={convertAvailableFrom}
+              convertEstimatedRate={convertEstimatedRate}
+              convertEstimatedTo={convertEstimatedTo}
+              quoteLoading={quoteLoading}
               submitting={submitting}
               feedback={feedback}
-              onChangeSide={handleChangeSide}
+              onChangeTicketMode={handleChangeTicketMode}
+              onChangeBuyMethod={handleChangeBuyMethod}
               onChangeOrderType={handleChangeOrderType}
-              onChangeStopPrice={(val) => {
-                setStopPriceInput(val);
-                if (feedback) setFeedback(null);
-              }}
               onChangePrice={handleChangePrice}
               onFillMarketPrice={handleFillMarketPrice}
               onResetBookPrice={handleResetBookPrice}
@@ -518,18 +672,37 @@ export const TradingPage: React.FC = () => {
               onChangeTotal={handleChangeTotal}
               onApplyPercentage={handleApplyPercentage}
               onSelectReceivingAddress={setSelectedReceivingAddressId}
-              onOpenPreview={() => setPreviewOpen(true)}
+              onChangeConvertFromAsset={(sym) => {
+                setConvertFromAsset(sym);
+                if (sym === convertToAsset) {
+                  const fallback = enabledAssets.find((a) => a.symbol !== sym);
+                  if (fallback) setConvertToAsset(fallback.symbol);
+                }
+                setFeedback(null);
+              }}
+              onChangeConvertToAsset={(sym) => {
+                setConvertToAsset(sym);
+                setFeedback(null);
+              }}
+              onSwapConvertAssets={handleSwapConvertAssets}
+              onChangeConvertAmount={(val) => {
+                setConvertAmountInput(val);
+                if (feedback) setFeedback(null);
+              }}
+              onApplyConvertPercentage={handleApplyConvertPercentage}
+              onOpenPreview={handleOpenPreview}
             />
           </div>
         </div>
 
-        {/* Bottom Workspace: Recent Market Trades + Purchase Orders + Open Orders + Order History + Trade History */}
+        {/* Bottom Workspace */}
         <TradeHistoryPanel
           symbol={activePair.symbol}
           showAccountTabs={true}
           userTrades={currentUserTrades}
           userOrders={currentUserOrders}
           userManualOrders={currentUserManualPurchaseOrders}
+          userConversions={currentUserConversions}
           isAuthenticated={Boolean(currentProfile)}
           onSelectPrice={handleSelectOrderBookPrice}
           onInspectManualOrder={(order) => setActiveManualOrderId(order.id)}
@@ -538,13 +711,18 @@ export const TradingPage: React.FC = () => {
 
       <OrderPreviewModal
         open={previewOpen}
+        mode={previewMode}
         pair={activePair}
         evaluation={evaluation}
+        activeQuote={activeQuote}
+        quoteError={quoteError}
+        quoteLoading={quoteLoading}
         manualPurchaseQuote={manualPurchaseQuote}
         selectedReceivingAddress={selectedReceivingAddress}
         submitting={submitting}
-        onConfirm={() => void handleConfirmOrder()}
-        onConfirmManualPurchase={handleConfirmManualPurchase}
+        onRefreshQuote={() => void fetchServerQuote()}
+        onConfirmQuote={() => void handleConfirmInstantQuote()}
+        onConfirmManualPurchase={() => void handleConfirmManualPurchase()}
         onClose={() => setPreviewOpen(false)}
       />
 

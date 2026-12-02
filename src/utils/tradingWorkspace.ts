@@ -192,7 +192,6 @@ export function evaluateTradingOrder(params: {
     dataStatus,
     isAuthenticated,
     accountStatus,
-    kycStatus,
     pairEnabled,
     assetEnabled,
     baseAsset,
@@ -270,9 +269,6 @@ export function evaluateTradingOrder(params: {
           : 'Account is suspended. Trading is disabled.'
       );
     }
-    if (side === 'sell' && kycStatus !== 'approved') {
-      blockingErrors.push('Approved KYC verification is required before selling assets.');
-    }
   }
 
   if (!liveAvailable) {
@@ -336,7 +332,7 @@ export function evaluateTradingOrder(params: {
   }
 
   const warnings: string[] = [
-    'Order execution requires an active connected liquidity venue; unrouted orders do not debit balances.',
+    'Instant execution uses short-lived server quotes settled atomically against platform inventory.',
   ];
   if (usingReferenceFallback) {
     warnings.push(
@@ -346,10 +342,6 @@ export function evaluateTradingOrder(params: {
   if (orderType === 'stop_limit') {
     warnings.push(
       'Stop-Limit conditional trigger matching is currently unavailable.'
-    );
-  } else {
-    warnings.push(
-      'External liquidity venue routing is not configured; confirmed orders will not debit account balances.'
     );
   }
 
@@ -406,7 +398,7 @@ export function evaluateTradingOrder(params: {
 
   const primaryValidationError = inputValidationError
     ? inputValidationError
-    : hasInput || !liveAvailable || (isAuthenticated && (accountStatus !== 'active' || (side === 'sell' && kycStatus !== 'approved')))
+    : hasInput || !liveAvailable || (isAuthenticated && accountStatus !== 'active')
       ? blockingErrors[0] ?? null
       : null;
 

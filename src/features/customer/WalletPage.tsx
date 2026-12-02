@@ -5,11 +5,8 @@ import {
   ArrowUpFromLine,
   Eye,
   EyeOff,
-  FileText,
-  History,
   ReceiptText,
   ShieldAlert,
-  ShieldCheck,
 } from 'lucide-react';
 import { CustomerLayout } from '../../components/layout/CustomerLayout';
 import {
@@ -21,8 +18,9 @@ import {
   WithdrawalStatusLabel,
 } from '../../components/ui/CommonPrimitives';
 import { useAppState } from '../../context/AppStateContext';
+import { previewWithdrawal } from '../../utils/exchangeEngine';
 import { filterAndSortWalletAssets } from '../../utils/walletWorkspace';
-import { formatCryptoPrice, formatQty, formatUsdt } from '../../utils/tradingMath';
+import { formatQty, formatUsdt } from '../../utils/tradingMath';
 
 export const WalletPage: React.FC<{
   mode?: 'wallets' | 'deposit' | 'withdraw';
@@ -55,6 +53,8 @@ export const WalletPage: React.FC<{
     toggleHideBalances,
     requestDepositAddress,
     submitDeposit,
+    requestWithdrawal,
+    cancelWithdrawal,
   } = useAppState();
 
   const [activeTab, setActiveTab] = useState<'wallets' | 'deposit' | 'withdraw'>(initialTab);
@@ -63,8 +63,7 @@ export const WalletPage: React.FC<{
   const [sortField, setSortField] = useState<'symbol' | 'value' | 'change'>('value');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
 
-  const [depositMethod, setDepositMethod] = useState<'crypto' | 'bank' | 'ach' | 'card' | 'wire'>('crypto');
-  const [unavailableModalMethod, setUnavailableModalMethod] = useState<string | null>(null);
+  const [depositMethod, setDepositMethod] = useState<'crypto'>('crypto');
   const [depAmountInput, setDepAmountInput] = useState('');
   const [depTxHashInput, setDepTxHashInput] = useState('');
   const [depSubmitFeedback, setDepSubmitFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -113,6 +112,42 @@ export const WalletPage: React.FC<{
   const [depLoading, setDepLoading] = useState(false);
   const [depFeedback, setDepFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Withdrawal state
+  const withdrawalAssets = useMemo(() => {
+    const syms = Array.from(new Set(networks.map((n) => n.assetSymbol)));
+    return syms.length > 0 ? syms : ['USDT', 'BTC', 'ETH', 'SOL'];
+  }, [networks]);
+  const initialWdAsset =
+    urlAsset && withdrawalAssets.includes(urlAsset) ? urlAsset : (withdrawalAssets[0] ?? 'USDT');
+  const [wdAsset, setWdAsset] = useState<string>(initialWdAsset);
+  useEffect(() => {
+    if (urlAsset && withdrawalAssets.includes(urlAsset)) {
+      setWdAsset(urlAsset);
+      if (depositAssets.includes(urlAsset)) {
+        setDepAsset(urlAsset);
+      }
+    }
+  }, [urlAsset, withdrawalAssets, depositAssets]);
+
+  const wdNetworks = useMemo(
+    () => networks.filter((n) => n.assetSymbol === wdAsset),
+    [networks, wdAsset]
+  );
+  const [wdNetworkCode, setWdNetworkCode] = useState<string>(wdNetworks[0]?.code ?? 'TRC-20');
+  useEffect(() => {
+    if (!wdNetworks.some((n) => n.code === wdNetworkCode)) {
+      setWdNetworkCode(wdNetworks[0]?.code ?? '');
+    }
+  }, [wdNetworks, wdNetworkCode]);
+
+  const [wdDestinationAddress, setWdDestinationAddress] = useState('');
+  const [wdMemoOrTag, setWdMemoOrTag] = useState('');
+  const [wdGrossAmount, setWdGrossAmount] = useState('');
+  const [wdTwoFactorCode, setWdTwoFactorCode] = useState('');
+  const [wdSubmitting, setWdSubmitting] = useState(false);
+  const [wdCancellingId, setWdCancellingId] = useState<string | null>(null);
+  const [wdFeedback, setWdFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
   const walletRows = useMemo(
     () =>
       filterAndSortWalletAssets({
@@ -157,6 +192,25 @@ export const WalletPage: React.FC<{
   const assignedDepositAddress = currentUserDepositAddresses.find(
     (d) => d.assetSymbol === depAsset && d.networkCode === depNetworkCode
   );
+
+  const activeWdNetwork =
+    wdNetworks.find((n) => n.code === wdNetworkCode) ?? wdNetworks[0];
+  const wdBalanceRow = currentUserBalances.find((b) => b.assetSymbol === wdAsset);
+  const wdAvailable = wdBalanceRow?.available ?? 0;
+  const wdReserved = wdBalanceRow?.reserved ?? 0;
+  const wdMarket = marketPrices.find((m) => m.symbol === `${wdAsset}/USDT`);
+  const wdQuotePreview = previewWithdrawal({
+    accountStatus: currentProfile?.accountStatus ?? 'active',
+    kycStatus: currentProfile?.kycStatus ?? 'not_submitted',
+    twoFactorEnabled: Boolean(currentProfile?.twoFactorEnabled),
+    twoFactorCode: wdTwoFactorCode,
+    network: activeWdNetwork,
+    destinationAddress: wdDestinationAddress,
+    memoOrTag: wdMemoOrTag,
+    grossAmount: Number(wdGrossAmount),
+    availableBalance: wdAvailable,
+    estimatedUsdtPrice: wdAsset === 'USDT' ? 1 : (wdMarket?.price ?? 0),
+  });
 
   if (!currentProfile) {
     return (
@@ -213,6 +267,36 @@ export const WalletPage: React.FC<{
       setDepAmountInput('');
       setDepTxHashInput('');
     }
+  };
+
+  const handleSubmitWithdrawal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setWdFeedback(null);
+    setWdSubmitting(true);
+    const res = await requestWithdrawal({
+      assetSymbol: wdAsset,
+      networkCode: wdNetworkCode,
+      destinationAddress: wdDestinationAddress,
+      memoOrTag: wdMemoOrTag.trim() || undefined,
+      grossAmount: Number(wdGrossAmount),
+      twoFactorCode: wdTwoFactorCode,
+    });
+    setWdSubmitting(false);
+    setWdFeedback({ ok: res.ok, text: res.message });
+    if (res.ok) {
+      setWdDestinationAddress('');
+      setWdMemoOrTag('');
+      setWdGrossAmount('');
+      setWdTwoFactorCode('');
+    }
+  };
+
+  const handleCancelWithdrawal = async (withdrawalId: string) => {
+    setWdCancellingId(withdrawalId);
+    setWdFeedback(null);
+    const res = await cancelWithdrawal(withdrawalId);
+    setWdCancellingId(null);
+    setWdFeedback({ ok: res.ok, text: res.message });
   };
 
   return (
@@ -507,115 +591,26 @@ export const WalletPage: React.FC<{
                 </p>
               </button>
 
-              <button
-                type="button"
-                onClick={() => setUnavailableModalMethod('bank')}
-                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#004AE2]/50 transition-all group"
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold group-hover:text-[#004AE2]">Bank Transfer</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
-                    Available
-                  </span>
+              {[
+                { name: 'Bank Transfer', desc: 'Direct bank account rails are not connected.' },
+                { name: 'ACH', desc: 'ACH bank clearing is currently unavailable.' },
+                { name: 'Debit Card', desc: 'Card processing rails are currently unavailable.' },
+                { name: 'Wire Transfer', desc: 'Bank wire rails are currently unavailable.' },
+              ].map((rail) => (
+                <div
+                  key={rail.name}
+                  className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left opacity-70"
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-sm font-bold">{rail.name}</span>
+                    <span className="px-2 py-0.5 rounded bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8] text-[10px] font-semibold">
+                      Unavailable
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#686D76] dark:text-[#7E828A]">{rail.desc}</p>
                 </div>
-                <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Deposit using verified bank account settlement.
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setUnavailableModalMethod('ach')}
-                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#004AE2]/50 transition-all group"
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold group-hover:text-[#004AE2]">ACH</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
-                    Available
-                  </span>
-                </div>
-                <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Deposit through ACH bank transfer (1-3 business days).
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setUnavailableModalMethod('card')}
-                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#004AE2]/50 transition-all group"
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold group-hover:text-[#004AE2]">Debit Card</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
-                    Available
-                  </span>
-                </div>
-                <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Instant deposit using supported debit cards.
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setUnavailableModalMethod('wire')}
-                className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left hover:border-[#004AE2]/50 transition-all group"
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold group-hover:text-[#004AE2]">Wire Transfer</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
-                    Available
-                  </span>
-                </div>
-                <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Same-day bank wire deposit settlement.
-                </p>
-              </button>
+              ))}
             </div>
-
-            {/* Funding Method Instructions Modal */}
-            {unavailableModalMethod && (
-              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-                <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-4 shadow-2xl">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
-                      <ShieldCheck className="w-5 h-5 text-[#10C478]" />
-                      <h3 className="text-base font-bold">
-                        {unavailableModalMethod === 'bank' && 'Bank Transfer Instructions'}
-                        {unavailableModalMethod === 'ach' && 'ACH Deposit Instructions'}
-                        {unavailableModalMethod === 'card' && 'Debit Card Deposit Instructions'}
-                        {unavailableModalMethod === 'wire' && 'Wire Transfer Instructions'}
-                      </h3>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setUnavailableModalMethod(null)}
-                      className="p-1 rounded-lg text-[#686D76] hover:bg-[#E8EAEE] dark:hover:bg-[#242528]"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                  <p className="text-xs text-[#686D76] dark:text-[#9CA0A8] leading-relaxed">
-                    {unavailableModalMethod === 'bank' &&
-                      'Bank transfer deposits are available for verified US accounts. Ensure your bank account name matches your verified KYC legal name. Processing time: 1-3 business days.'}
-                    {unavailableModalMethod === 'ach' &&
-                      'ACH deposits are available via NACHA network settlement for verified accounts. Deposits clear within 1-3 business days and are credited immediately upon settlement.'}
-                    {unavailableModalMethod === 'card' &&
-                      'Debit card deposits provide instant purchasing power subject to standard network processing fees (2.9% + $0.30).'}
-                    {unavailableModalMethod === 'wire' &&
-                      'Domestic and international wire transfers are processed same-day when initiated before 3:00 PM EST. Account routing and reference number required.'}
-                  </p>
-                  <div className="pt-2 flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => setUnavailableModalMethod(null)}
-                      className="px-5 py-2 rounded-xl bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
-                    >
-                      Got it
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
 
             <section className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-4">
               <div className="flex items-center justify-between gap-2">
@@ -835,62 +830,271 @@ export const WalletPage: React.FC<{
           </div>
         )}
 
-        {/* Tab 3: Withdrawal Experience (Strictly Non-Operational) */}
+        {/* Tab 3: Withdrawal Request & Operations Review */}
         {activeTab === 'withdraw' && (
           <div className="space-y-6">
-            <section className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-base font-semibold">Cryptocurrency Withdrawal</h2>
-                <span className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Service Unavailable
+            <section className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold">Cryptocurrency Withdrawal Request</h2>
+                  <p className="text-xs text-[#686D76] dark:text-[#7E828A] mt-0.5">
+                    Requests reserve funds immediately and enter compliance &amp; operations review for manual external settlement.
+                  </p>
+                </div>
+                <span className="text-xs font-mono-num text-[#686D76] dark:text-[#7E828A]">
+                  Avail: {formatQty(wdAvailable)} {wdAsset} · Reserved: {formatQty(wdReserved)} {wdAsset}
                 </span>
               </div>
 
-              {/* Required non-operational withdrawal notice */}
-              <div
-                role="alert"
-                className="p-4 rounded-xl bg-[#FEF3C7]/40 dark:bg-[#D97706]/15 border border-[#D97706]/40 flex items-start gap-3"
-              >
-                <ShieldAlert className="w-5 h-5 text-[#D97706] shrink-0 mt-0.5" />
-                <div className="space-y-1 text-xs">
-                  <p className="font-semibold text-[#111214] dark:text-[#F4F5F7]">
-                    Withdrawal not available at the moment try again later or contact support if this persists.
-                  </p>
-                  <p className="text-[#686D76] dark:text-[#7E828A]">
-                    Outgoing blockchain settlements and automatic custody debits are temporarily unavailable. No asset movements or ledger debits execute.
-                  </p>
+              {(currentProfile.kycStatus !== 'approved' || !currentProfile.twoFactorEnabled) && (
+                <div
+                  role="alert"
+                  className="p-4 rounded-xl bg-[#FEF3C7]/40 dark:bg-[#D97706]/15 border border-[#D97706]/40 flex items-start gap-3"
+                >
+                  <ShieldAlert className="w-5 h-5 text-[#D97706] shrink-0 mt-0.5" />
+                  <div className="space-y-1.5 text-xs">
+                    <p className="font-semibold text-[#111214] dark:text-[#F4F5F7]">
+                      Security Prerequisites Required Before Withdrawal Submission
+                    </p>
+                    <ul className="space-y-1 text-[#686D76] dark:text-[#9CA0A8]">
+                      {currentProfile.kycStatus !== 'approved' && (
+                        <li>
+                          Approved KYC verification is required (current status:{' '}
+                          <span className="font-semibold capitalize">{currentProfile.kycStatus.replace('_', ' ')}</span>).{' '}
+                          <Link to="/kyc" className="font-semibold text-[#004AE2] dark:text-[#60A5FA] hover:underline">
+                            Complete KYC &rarr;
+                          </Link>
+                        </li>
+                      )}
+                      {!currentProfile.twoFactorEnabled && (
+                        <li>
+                          Two-Factor Authentication (2FA) must be enabled for outgoing withdrawals.{' '}
+                          <Link to="/settings" className="font-semibold text-[#004AE2] dark:text-[#60A5FA] hover:underline">
+                            Enable 2FA in Settings &rarr;
+                          </Link>
+                        </li>
+                      )}
+                    </ul>
+                  </div>
                 </div>
-              </div>
+              )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 opacity-70 pointer-events-none">
-                <div>
-                  <label className="block text-xs font-medium mb-1.5">Asset</label>
-                  <input
-                    type="text"
-                    disabled
-                    value="USDT"
-                    className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1.5">Network</label>
-                  <input
-                    type="text"
-                    disabled
-                    value="TRC-20 — Tron Network"
-                    className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
-                  />
-                </div>
-              </div>
+              <form onSubmit={handleSubmitWithdrawal} className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="wd-asset" className="block text-xs font-medium mb-1.5">
+                      Asset
+                    </label>
+                    <select
+                      id="wd-asset"
+                      value={wdAsset}
+                      onChange={(e) => {
+                        setWdAsset(e.target.value);
+                        setWdFeedback(null);
+                      }}
+                      className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
+                    >
+                      {withdrawalAssets.map((sym) => (
+                        <option key={sym} value={sym}>
+                          {sym}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-              <button
-                type="button"
-                disabled
-                aria-disabled="true"
-                className="w-full sm:w-auto px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold opacity-50 cursor-not-allowed"
-              >
-                Request Withdrawal
-              </button>
+                  <div>
+                    <label htmlFor="wd-network" className="block text-xs font-medium mb-1.5">
+                      Network
+                    </label>
+                    <select
+                      id="wd-network"
+                      value={wdNetworkCode}
+                      onChange={(e) => {
+                        setWdNetworkCode(e.target.value);
+                        setWdFeedback(null);
+                      }}
+                      className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
+                    >
+                      {wdNetworks.map((n) => (
+                        <option key={n.id} value={n.code}>
+                          {n.code} — {n.name} {!n.isWithdrawalEnabled ? '(Disabled)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {activeWdNetwork && (
+                  <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-3.5 text-xs">
+                    <div>
+                      <dt className="text-[#686D76] dark:text-[#7E828A]">Minimum</dt>
+                      <dd className="font-mono-num font-semibold mt-0.5">
+                        {activeWdNetwork.minWithdrawal} {activeWdNetwork.assetSymbol}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[#686D76] dark:text-[#7E828A]">Network Fee</dt>
+                      <dd className="font-mono-num font-semibold mt-0.5">
+                        {activeWdNetwork.networkFee} {activeWdNetwork.assetSymbol}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[#686D76] dark:text-[#7E828A]">Platform Fee</dt>
+                      <dd className="font-mono-num font-semibold mt-0.5">
+                        {activeWdNetwork.platformFee} {activeWdNetwork.assetSymbol}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[#686D76] dark:text-[#7E828A]">Memo / Tag</dt>
+                      <dd className="font-semibold mt-0.5">
+                        {activeWdNetwork.memoRequired ? 'Required' : 'Optional'}
+                      </dd>
+                    </div>
+                  </dl>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="wd-dest" className="block text-xs font-medium mb-1.5">
+                      Destination Address
+                    </label>
+                    <input
+                      id="wd-dest"
+                      type="text"
+                      value={wdDestinationAddress}
+                      onChange={(e) => setWdDestinationAddress(e.target.value)}
+                      placeholder={`Enter ${wdNetworkCode} destination address`}
+                      required
+                      className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs focus:outline-none focus:border-[#004AE2]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="wd-memo" className="block text-xs font-medium mb-1.5">
+                      Destination Tag / Memo {activeWdNetwork?.memoRequired ? '(Required)' : '(Optional)'}
+                    </label>
+                    <input
+                      id="wd-memo"
+                      type="text"
+                      value={wdMemoOrTag}
+                      onChange={(e) => setWdMemoOrTag(e.target.value)}
+                      required={Boolean(activeWdNetwork?.memoRequired)}
+                      placeholder={activeWdNetwork?.memoRequired ? 'Required memo or tag' : 'Optional memo'}
+                      className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs focus:outline-none focus:border-[#004AE2]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label htmlFor="wd-amount" className="text-xs font-medium">
+                        Withdrawal Gross Amount ({wdAsset})
+                      </label>
+                      <button
+                        type="button"
+                        disabled={wdAvailable <= 0}
+                        onClick={() => setWdGrossAmount(String(wdAvailable))}
+                        className="text-[11px] font-semibold text-[#004AE2] dark:text-[#60A5FA] hover:underline disabled:opacity-45"
+                      >
+                        Max ({formatQty(wdAvailable)})
+                      </button>
+                    </div>
+                    <input
+                      id="wd-amount"
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={wdGrossAmount}
+                      onChange={(e) => setWdGrossAmount(e.target.value)}
+                      placeholder="0.00"
+                      required
+                      className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm focus:outline-none focus:border-[#004AE2]"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="wd-2fa" className="block text-xs font-medium mb-1.5">
+                      2FA Confirmation Code (6 digits)
+                    </label>
+                    <input
+                      id="wd-2fa"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={wdTwoFactorCode}
+                      onChange={(e) => setWdTwoFactorCode(e.target.value)}
+                      placeholder="123456"
+                      required
+                      className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm focus:outline-none focus:border-[#004AE2]"
+                    />
+                  </div>
+                </div>
+
+                {/* Net Payout Summary */}
+                <dl className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-4 space-y-1.5 text-xs">
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#686D76] dark:text-[#7E828A]">Total Fee (Network + Platform)</dt>
+                    <dd className="font-mono-num font-semibold">
+                      {formatQty(
+                        (activeWdNetwork?.networkFee ?? 0) + (activeWdNetwork?.platformFee ?? 0)
+                      )}{' '}
+                      {wdAsset}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#686D76] dark:text-[#7E828A]">Estimated Net Payout</dt>
+                    <dd className="font-mono-num font-semibold text-[#10C478]">
+                      {wdQuotePreview.valid
+                        ? `${formatQty(wdQuotePreview.netReceived)} ${wdAsset}`
+                        : Number(wdGrossAmount) > 0
+                          ? `${formatQty(
+                              Math.max(
+                                0,
+                                Number(wdGrossAmount) -
+                                  ((activeWdNetwork?.networkFee ?? 0) +
+                                    (activeWdNetwork?.platformFee ?? 0))
+                              )
+                            )} ${wdAsset}`
+                          : '—'}
+                    </dd>
+                  </div>
+                  {wdQuotePreview.valid && (
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-[#686D76] dark:text-[#7E828A]">Compliance Review Policy</dt>
+                      <dd className="font-semibold">
+                        {wdQuotePreview.requiredApprovals === 2
+                          ? 'Dual-Control (2 Admin Approvals)'
+                          : 'Standard (1 Admin Approval)'}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+
+                {wdFeedback && (
+                  <p
+                    role="status"
+                    className={`text-xs font-medium ${
+                      wdFeedback.ok ? 'text-[#10C478]' : 'text-[#F0525E]'
+                    }`}
+                  >
+                    {wdFeedback.text}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={
+                    wdSubmitting ||
+                    currentProfile.accountStatus !== 'active' ||
+                    currentProfile.kycStatus !== 'approved' ||
+                    !currentProfile.twoFactorEnabled ||
+                    !activeWdNetwork?.isWithdrawalEnabled
+                  }
+                  className="w-full sm:w-auto px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {wdSubmitting ? 'Submitting Request...' : 'Submit Withdrawal Request'}
+                </button>
+              </form>
             </section>
 
             {/* Withdrawal History */}
@@ -907,27 +1111,63 @@ export const WalletPage: React.FC<{
                       <tr className="text-left text-[#686D76] dark:text-[#7E828A] border-b border-[#E2E4E9] dark:border-[#22242A]">
                         <th className="py-2 pr-3 font-medium">Asset / Network</th>
                         <th className="py-2 pr-3 font-medium">Destination</th>
-                        <th className="py-2 pr-3 font-medium text-right">Net Amount</th>
+                        <th className="py-2 pr-3 font-medium text-right">Gross</th>
+                        <th className="py-2 pr-3 font-medium text-right">Net Payout</th>
+                        <th className="py-2 pr-3 font-medium">Approvals</th>
                         <th className="py-2 pr-3 font-medium">Status</th>
+                        <th className="py-2 pr-3 font-medium">Details</th>
+                        <th className="py-2 font-medium text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
-                      {currentUserWithdrawals.map((w) => (
-                        <tr key={w.id}>
-                          <td className="py-2.5 pr-3 font-medium whitespace-nowrap">
-                            {w.assetSymbol} ({w.networkCode})
-                          </td>
-                          <td className="py-2.5 pr-3 font-mono-num truncate max-w-[160px]">
-                            {w.destinationAddress}
-                          </td>
-                          <td className="py-2.5 pr-3 text-right font-mono-num font-semibold">
-                            {formatQty(w.netAmount)}
-                          </td>
-                          <td className="py-2.5 pr-3">
-                            <WithdrawalStatusLabel status={w.status} />
-                          </td>
-                        </tr>
-                      ))}
+                      {currentUserWithdrawals.map((w) => {
+                        const canCancel =
+                          w.status === 'REQUESTED' ||
+                          w.status === 'RISK_REVIEW' ||
+                          w.status === 'PENDING_ADMIN_APPROVAL';
+                        return (
+                          <tr key={w.id}>
+                            <td className="py-2.5 pr-3 font-medium whitespace-nowrap">
+                              {w.assetSymbol} ({w.networkCode})
+                            </td>
+                            <td className="py-2.5 pr-3 font-mono-num truncate max-w-[160px]">
+                              {w.destinationAddress}
+                            </td>
+                            <td className="py-2.5 pr-3 text-right font-mono-num">
+                              {formatQty(w.grossAmount)}
+                            </td>
+                            <td className="py-2.5 pr-3 text-right font-mono-num font-semibold">
+                              {formatQty(w.netAmount)}
+                            </td>
+                            <td className="py-2.5 pr-3 font-mono-num">
+                              {w.approvals.filter((a) => a.decision === 'approved').length}/
+                              {w.requiredApprovals}
+                            </td>
+                            <td className="py-2.5 pr-3">
+                              <WithdrawalStatusLabel status={w.status} />
+                            </td>
+                            <td className="py-2.5 pr-3 text-[#686D76] dark:text-[#9CA0A8] max-w-[180px] truncate">
+                              {w.rejectionReason ||
+                                w.failureReason ||
+                                (w.status === 'APPROVED'
+                                  ? 'Approved — awaiting manual external settlement'
+                                  : w.txHash || 'In review queue')}
+                            </td>
+                            <td className="py-2.5 text-right whitespace-nowrap">
+                              {canCancel && (
+                                <button
+                                  type="button"
+                                  disabled={wdCancellingId === w.id}
+                                  onClick={() => void handleCancelWithdrawal(w.id)}
+                                  className="px-2.5 py-1 rounded bg-[#E8EAEE] dark:bg-[#242528] text-xs font-semibold hover:opacity-90 disabled:opacity-45"
+                                >
+                                  {wdCancellingId === w.id ? 'Cancelling...' : 'Cancel'}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

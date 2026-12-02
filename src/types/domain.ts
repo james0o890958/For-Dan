@@ -17,6 +17,8 @@ export type LedgerTransactionType =
   | 'withdrawal_refund'
   | 'spot_buy'
   | 'spot_sell'
+  | 'crypto_convert'
+  | 'referral_reward'
   | 'trading_fee'
   | 'adjustment'
   | 'reversal';
@@ -58,6 +60,7 @@ export type NotificationCategory =
   | 'KYC'
   | 'Market'
   | 'Trade'
+  | 'Referral'
   | 'Compliance'
   | 'Notice';
 
@@ -71,6 +74,7 @@ export interface Profile {
   accountStatus: AccountStatus;
   kycStatus: KycStatus;
   preferredLanguage: string;
+  referralCode?: string | null;
   createdAt: string;
 }
 
@@ -136,6 +140,12 @@ export interface TradingPair {
   minOrderUsdt: number;
   venueSymbol: string;
   isEnabled: boolean;
+  buySpreadBps?: number;
+  sellSpreadBps?: number;
+  maxOrderUsdt?: number;
+  quoteTtlSeconds?: number;
+  buyEnabled?: boolean;
+  sellEnabled?: boolean;
 }
 
 export type MarketTimeframe = '15M' | '1H' | '4H' | '1D' | '1W';
@@ -391,14 +401,19 @@ export interface ProviderHealth {
   name: string;
   category: 'custody' | 'liquidity' | 'market_data' | 'kyt_indexer' | 'kyc_sanctions';
   status: ProviderConnectionStatus;
-  requiredPhase: 'Phase B' | 'Phase C' | 'Phase D';
+  requiredPhase: string;
   details: string;
   lastCheckedAt: string | null;
 }
 
 export interface ReconciliationRun {
   id: string;
-  scope: 'ledger_vs_balances' | 'ledger_vs_custody' | 'trades_vs_venue';
+  scope:
+    | 'ledger_vs_balances'
+    | 'company_inventory_vs_movements'
+    | 'customer_balances_vs_ledger'
+    | 'ledger_vs_custody'
+    | 'trades_vs_venue';
   assetSymbol: string | null;
   expectedTotal: number;
   observedTotal: number;
@@ -406,6 +421,137 @@ export interface ReconciliationRun {
   status: 'matched' | 'mismatch' | 'unconfigured';
   details: string;
   createdAt: string;
+}
+
+export interface PriceQuoteRecord {
+  id: string;
+  userId: string;
+  quoteKind: 'spot' | 'convert';
+  pairSymbol: string | null;
+  side: 'buy' | 'sell' | 'convert';
+  fromAsset: string;
+  toAsset: string;
+  fromAmount: number;
+  estimatedToAmount: number;
+  rawMarketPrice: number;
+  executionRate: number;
+  spreadBps: number;
+  feeRate: number;
+  feeAsset: string;
+  estimatedFeeAmount: number;
+  sourceName: string;
+  status: 'ACTIVE' | 'CONSUMED' | 'EXPIRED';
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface ConversionRecord {
+  id: string;
+  userId: string;
+  fromAsset: string;
+  toAsset: string;
+  fromAmount: number;
+  toAmount: number;
+  rawRate: number;
+  executionRate: number;
+  spreadBps: number;
+  feeAsset: string;
+  feeAmount: number;
+  quoteId: string | null;
+  idempotencyKey: string;
+  createdAt: string;
+}
+
+export interface CompanyInventoryItem {
+  id: string;
+  assetSymbol: string;
+  availableAmount: number;
+  reservedAmount: number;
+  committedAmount: number;
+  minThreshold: number;
+  tradingEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface ReferralSettings {
+  isEnabled: boolean;
+  rewardAsset: string;
+  rewardAmount: number;
+  qualifyingEvent: 'REGISTRATION';
+  updatedAt: string;
+}
+
+export type ReferralStatus = 'qualified' | 'rewarded' | 'disabled' | 'ineligible' | 'flagged';
+export type ReferralRewardStatus = 'CREDITED' | 'SKIPPED_DISABLED' | 'HELD_REVIEW' | 'CANCELLED';
+
+export interface ReferralRecord {
+  id: string;
+  inviterUserId: string;
+  inviterPublicUserId?: string;
+  inviterEmail?: string;
+  inviterName?: string;
+  inviteeUserId: string;
+  inviteePublicUserId?: string;
+  inviteeEmail?: string;
+  inviteeName?: string;
+  referralCodeUsed: string;
+  qualifyingEvent: 'REGISTRATION';
+  status: ReferralStatus;
+  suspiciousFlag: boolean;
+  suspiciousReason: string | null;
+  registrationIp: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  rewardId?: string | null;
+  rewardAsset?: string | null;
+  rewardAmount?: number | null;
+  rewardStatus?: ReferralRewardStatus | null;
+  ledgerTxId?: string | null;
+}
+
+export interface ReferralRewardRecord {
+  id: string;
+  referralId: string;
+  beneficiaryUserId: string;
+  assetSymbol: string;
+  amount: number;
+  status: ReferralRewardStatus;
+  ledgerTxId: string | null;
+  idempotencyKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReferralStats {
+  totalInvited: number;
+  rewardedCount: number;
+  flaggedCount: number;
+  totalEarned: number;
+  rewardAsset: string;
+}
+
+export interface ReferralMePayload {
+  referralCode: string;
+  referralLink: string;
+  settings: ReferralSettings;
+  stats: ReferralStats;
+  referrals: ReferralRecord[];
+  rewards: ReferralRewardRecord[];
+}
+
+export interface AdminReferralsPayload {
+  settings: ReferralSettings;
+  referrals: ReferralRecord[];
+  summary: {
+    totalReferrals: number;
+    rewardedCount: number;
+    flaggedCount: number;
+    disabledCount: number;
+    ineligibleCount: number;
+    totalCreditedAmount: number;
+  };
 }
 
 export type ManualPurchaseOrderStatus =

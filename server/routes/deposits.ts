@@ -148,6 +148,7 @@ function mapProfileRow(row: Record<string, unknown>): Profile {
     accountStatus: String(row.account_status) as AccountStatus,
     kycStatus: String(row.kyc_status) as KycStatus,
     preferredLanguage: String(row.preferred_language ?? 'English'),
+    referralCode: row.referral_code ? String(row.referral_code) : null,
     createdAt: toIso(row.created_at) ?? '',
   };
 }
@@ -194,6 +195,12 @@ function mapPairRow(row: Record<string, unknown>): TradingPair {
     minOrderUsdt: Number(row.min_order_usdt),
     venueSymbol: row.venue_symbol ? String(row.venue_symbol) : '',
     isEnabled: Boolean(row.is_enabled),
+    buySpreadBps: row.buy_spread_bps !== undefined ? Number(row.buy_spread_bps) : undefined,
+    sellSpreadBps: row.sell_spread_bps !== undefined ? Number(row.sell_spread_bps) : undefined,
+    maxOrderUsdt: row.max_order_usdt !== undefined ? Number(row.max_order_usdt) : undefined,
+    quoteTtlSeconds: row.quote_ttl_seconds !== undefined ? Number(row.quote_ttl_seconds) : undefined,
+    buyEnabled: row.buy_enabled !== undefined ? Boolean(row.buy_enabled) : undefined,
+    sellEnabled: row.sell_enabled !== undefined ? Boolean(row.sell_enabled) : undefined,
   };
 }
 
@@ -289,10 +296,10 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
     asyncHandler(async (req, res) => {
       const userId = req.auth!.userId;
       const data = await runInTx(async (client) => {
-        const [profileRes, balRes, addrRes, assetRes, netRes, pairRes, notifRes] = await Promise.all([
+        const [profileRes, balRes, addrRes, assetRes, netRes, pairRes, notifRes, msRes] = await Promise.all([
           client.query(
             `SELECT id, public_user_id, email, full_name, phone, totp_enabled,
-                    account_status, kyc_status, preferred_language, created_at::text AS created_at
+                    account_status, kyc_status, preferred_language, referral_code, created_at::text AS created_at
              FROM public.profiles
              WHERE id = $1
              LIMIT 1`,
@@ -330,7 +337,9 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           ),
           client.query(
             `SELECT id, symbol, base_asset, quote_asset, fee_rate::text AS fee_rate,
-                    min_order_usdt::text AS min_order_usdt, venue_symbol, is_enabled
+                    min_order_usdt::text AS min_order_usdt, venue_symbol, is_enabled,
+                    buy_spread_bps, sell_spread_bps, max_order_usdt::text AS max_order_usdt,
+                    quote_ttl_seconds, buy_enabled, sell_enabled
              FROM public.trading_pairs
              ORDER BY symbol ASC`
           ),
@@ -343,10 +352,18 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
              LIMIT 100`,
             [userId]
           ),
+          client.query(
+            `SELECT provider_name, provider_status, refresh_interval_seconds, last_synced_at::text AS last_synced_at
+             FROM public.market_settings
+             WHERE id = 1
+             LIMIT 1`
+          ),
         ]);
 
         const profileRow = profileRes.rows[0];
         if (!profileRow) return null;
+
+        const msRow = msRes.rows[0];
 
         return {
           profile: mapProfileRow(profileRow),
@@ -357,6 +374,14 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           networks: netRes.rows.map(mapNetworkRow),
           tradingPairs: pairRes.rows.map(mapPairRow),
           notifications: notifRes.rows.map(mapNotificationRow),
+          marketSettings: msRow
+            ? {
+                providerName: String(msRow.provider_name),
+                providerStatus: String(msRow.provider_status),
+                refreshIntervalSeconds: Number(msRow.refresh_interval_seconds),
+                lastSyncedAt: toIso(msRow.last_synced_at) ?? '',
+              }
+            : null,
         };
       });
 
@@ -644,7 +669,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
         const [profilesRes, rolesRes] = await Promise.all([
           client.query(
             `SELECT id, public_user_id, email, full_name, phone, totp_enabled,
-                    account_status, kyc_status, preferred_language, created_at::text AS created_at
+                    account_status, kyc_status, preferred_language, referral_code, created_at::text AS created_at
              FROM public.profiles
              ORDER BY created_at DESC`
           ),

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ChevronDown, ChevronLeft, Eye, EyeOff } from 'lucide-react';
 import { useAppState } from '../../context/AppStateContext';
 import { LanguageModal } from '../../components/ui/CommonPrimitives';
@@ -169,11 +169,13 @@ export const LoginPage: React.FC = () => {
 export const RegisterPage: React.FC = () => {
   const { register, language } = useAppState();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
   const [mode, setMode] = useState<'email' | 'mobile'>('email');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [referralCode, setReferralCode] = useState(() => (searchParams.get('ref') ?? '').trim().toUpperCase());
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPwd, setShowPwd] = useState(false);
@@ -206,6 +208,7 @@ export const RegisterPage: React.FC = () => {
       phone: phone.trim() || undefined,
       password,
       preferredLanguage: language,
+      referralCode: referralCode.trim() || undefined,
     });
     setSubmitting(false);
     if (!res.ok) {
@@ -324,6 +327,20 @@ export const RegisterPage: React.FC = () => {
             placeholder="Confirm password"
             autoComplete="new-password"
             className="w-full h-12 px-4 rounded-xl bg-[#F4F5F7] dark:bg-[#141518] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm focus:outline-none focus:border-[#004AE2]"
+          />
+        </div>
+
+        <div>
+          <label htmlFor="reg-ref" className="block text-sm font-medium mb-1.5">
+            Referral Code (Optional)
+          </label>
+          <input
+            id="reg-ref"
+            type="text"
+            value={referralCode}
+            onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+            placeholder="Enter invitation code if referred"
+            className="w-full h-12 px-4 rounded-xl bg-[#F4F5F7] dark:bg-[#141518] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm uppercase focus:outline-none focus:border-[#004AE2]"
           />
         </div>
 

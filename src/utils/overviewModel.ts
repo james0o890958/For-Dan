@@ -1,5 +1,6 @@
 import type {
   Asset,
+  ConversionRecord,
   DepositRecord,
   LedgerTransaction,
   MarketPrice,
@@ -496,6 +497,7 @@ export function buildRecentActivityRows(params: {
   deposits: DepositRecord[];
   withdrawals: WithdrawalRequest[];
   trades: Trade[];
+  conversions?: ConversionRecord[];
   ledgerTransactions: LedgerTransaction[];
   filter?: ActivityFilter;
 }): { rows: ActivityRow[] } {
@@ -503,6 +505,7 @@ export function buildRecentActivityRows(params: {
     deposits,
     withdrawals,
     trades,
+    conversions = [],
     ledgerTransactions,
     filter = 'all',
   } = params;
@@ -564,17 +567,37 @@ export function buildRecentActivityRows(params: {
     });
   }
 
+  for (const c of conversions) {
+    liveRows.push({
+      id: `conv-${c.id}`,
+      category: 'trade',
+      typeLabel: 'Convert',
+      assetSymbol: c.toAsset,
+      description: `${c.fromAmount} ${c.fromAsset} → ${c.toAmount} ${c.toAsset}`,
+      amountDisplay: `+${c.toAmount} ${c.toAsset}`,
+      status: 'Settled',
+      statusTone: 'positive',
+      referenceId: c.id.slice(0, 12).toUpperCase(),
+      createdAt: c.createdAt,
+    });
+  }
+
   for (const tx of ledgerTransactions) {
-    if (tx.type === 'adjustment' || tx.type === 'reversal') {
+    if (tx.type === 'adjustment' || tx.type === 'reversal' || tx.type === 'referral_reward') {
       liveRows.push({
         id: `ltx-${tx.id}`,
         category: 'transfer',
-        typeLabel: tx.type === 'reversal' ? 'Reversal' : 'Adjustment',
+        typeLabel:
+          tx.type === 'reversal'
+            ? 'Reversal'
+            : tx.type === 'referral_reward'
+              ? 'Referral Reward'
+              : 'Adjustment',
         assetSymbol: 'USDT',
         description: tx.summary,
         amountDisplay: tx.sourceAccount,
         status: 'Recorded',
-        statusTone: 'neutral',
+        statusTone: tx.type === 'referral_reward' ? 'positive' : 'neutral',
         referenceId: tx.referenceId,
         createdAt: tx.createdAt,
       });
@@ -598,12 +621,13 @@ export interface GlobalSearchResult {
 
 const WORKSPACE_SEARCH_TARGETS: Array<{ label: string; subtitle: string; to: string; keywords: string }> = [
   { label: 'Overview', subtitle: 'Portfolio & exchange summary', to: '/overview', keywords: 'overview home dashboard portfolio' },
-  { label: 'Markets', subtitle: 'All spot pairs & live quotes', to: '/markets', keywords: 'markets tickers prices crypto' },
-  { label: 'Spot Trade', subtitle: 'Order book & market execution', to: '/trade', keywords: 'trade buy sell orderbook spot' },
-  { label: 'Wallets', subtitle: 'Asset balances & custody overview', to: '/wallets', keywords: 'wallets balances assets holdings' },
+  { label: 'Markets', subtitle: 'All market pairs & live quotes', to: '/markets', keywords: 'markets tickers prices crypto' },
+  { label: 'Trade & Convert', subtitle: 'Buy, sell & convert assets', to: '/trade', keywords: 'trade buy sell convert orderbook spot' },
+  { label: 'Wallets', subtitle: 'Asset balances & holdings overview', to: '/wallets', keywords: 'wallets balances assets holdings' },
   { label: 'Deposit', subtitle: 'Deposit assets & network config', to: '/deposit', keywords: 'deposit receive address custody' },
   { label: 'Withdraw', subtitle: 'Submit 2FA withdrawal request', to: '/withdraw', keywords: 'withdraw send transfer payout' },
   { label: 'Transactions', subtitle: 'Ledger history & audit trail', to: '/transactions', keywords: 'transactions ledger history activity' },
+  { label: 'Referrals', subtitle: 'Invite friends & track registration rewards', to: '/referrals', keywords: 'referral invite reward share qr code' },
   { label: 'Settings', subtitle: 'Security, 2FA & preferences', to: '/settings', keywords: 'settings profile security 2fa password' },
   { label: 'KYC Verification', subtitle: 'Compliance & identity screening', to: '/kyc', keywords: 'kyc identity compliance verification' },
 ];

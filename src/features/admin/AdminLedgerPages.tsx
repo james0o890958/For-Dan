@@ -39,6 +39,7 @@ export const AdminTradesPage: React.FC = () => {
   const {
     spotOrders,
     trades,
+    conversions,
     tradingPairs,
     profiles,
     manualPurchaseOrders,
@@ -47,7 +48,7 @@ export const AdminTradesPage: React.FC = () => {
     reviewManualPurchaseOrder,
     fulfilManualPurchaseOrder,
   } = useAppState();
-  const [tab, setTab] = useState<'purchase_orders' | 'orders' | 'trades'>('purchase_orders');
+  const [tab, setTab] = useState<'purchase_orders' | 'orders' | 'trades' | 'conversions'>('purchase_orders');
   const [search, setSearch] = useState('');
   const [pairFilter, setPairFilter] = useState<string>('all');
   const [sideFilter, setSideFilter] = useState<'all' | 'buy' | 'sell'>('all');
@@ -156,6 +157,21 @@ export const AdminTradesPage: React.FC = () => {
     });
   }, [trades, pairFilter, sideFilter, search, profileMap]);
 
+  const filteredConversions = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return conversions.filter((c) => {
+      if (!q) return true;
+      const customer = profileMap.get(c.userId);
+      return (
+        c.fromAsset.toLowerCase().includes(q) ||
+        c.toAsset.toLowerCase().includes(q) ||
+        (customer?.fullName.toLowerCase().includes(q) ?? false) ||
+        (customer?.email.toLowerCase().includes(q) ?? false) ||
+        (customer?.publicUserId.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [conversions, search, profileMap]);
+
   const selectedPurchaseOrder = selectedPurchaseOrderId
     ? manualPurchaseOrders.find((o) => o.id === selectedPurchaseOrderId) ?? null
     : null;
@@ -211,7 +227,7 @@ export const AdminTradesPage: React.FC = () => {
                   : 'bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8]'
               }`}
             >
-              Spot Orders ({filteredOrders.length})
+              Trade Orders ({filteredOrders.length})
             </button>
             <button
               type="button"
@@ -223,6 +239,17 @@ export const AdminTradesPage: React.FC = () => {
               }`}
             >
               Settled Trades ({filteredTrades.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('conversions')}
+              className={`px-4 py-2 rounded-full text-xs font-semibold ${
+                tab === 'conversions'
+                  ? 'bg-[#004AE2] text-white'
+                  : 'bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8]'
+              }`}
+            >
+              Conversions ({filteredConversions.length})
             </button>
           </div>
 
@@ -395,8 +422,8 @@ export const AdminTradesPage: React.FC = () => {
         ) : tab === 'orders' ? (
           filteredOrders.length === 0 ? (
             <EmptyState
-              title="No spot orders recorded"
-              description="Customer orders routed to the liquidity venue appear here with full rejection and fill status."
+              title="No trade orders recorded"
+              description="Customer orders executed on the internal trading desk appear here with full fill and status details."
             />
           ) : (
             <div className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] overflow-hidden">
@@ -409,7 +436,7 @@ export const AdminTradesPage: React.FC = () => {
                       <th className="py-3 px-4 font-medium">Side</th>
                       <th className="py-3 px-4 font-medium text-right">Requested</th>
                       <th className="py-3 px-4 font-medium">Status</th>
-                      <th className="py-3 px-4 font-medium">Venue / Reason</th>
+                      <th className="py-3 px-4 font-medium">Desk / Reference</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
@@ -446,10 +473,68 @@ export const AdminTradesPage: React.FC = () => {
               </div>
             </div>
           )
+        ) : tab === 'conversions' ? (
+          filteredConversions.length === 0 ? (
+            <EmptyState
+              title="No crypto conversions recorded"
+              description="Customer instant asset conversions appear here once settled."
+            />
+          ) : (
+            <div className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs sm:text-sm">
+                  <thead>
+                    <tr className="bg-[#E8EAEE] dark:bg-[#262629] text-left text-xs text-[#686D76] dark:text-[#7E828A]">
+                      <th className="py-3 px-4 font-medium">Customer</th>
+                      <th className="py-3 px-4 font-medium">Swap</th>
+                      <th className="py-3 px-4 font-medium text-right">From Amount</th>
+                      <th className="py-3 px-4 font-medium text-right">To Amount</th>
+                      <th className="py-3 px-4 font-medium text-right">Rate</th>
+                      <th className="py-3 px-4 font-medium text-right">Fee</th>
+                      <th className="py-3 px-4 font-medium">Settled</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
+                    {filteredConversions.map((c) => {
+                      const customer = profileMap.get(c.userId);
+                      return (
+                        <tr key={c.id}>
+                          <td className="py-3 px-4">
+                            <p className="font-semibold">{customer?.fullName ?? 'Customer'}</p>
+                            <p className="text-[11px] font-mono-num text-[#686D76] dark:text-[#7E828A]">
+                              ID {customer?.publicUserId}
+                            </p>
+                          </td>
+                          <td className="py-3 px-4 font-semibold">
+                            {c.fromAsset} &rarr; {c.toAsset}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-num">
+                            {formatQty(c.fromAmount)} {c.fromAsset}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-num font-semibold text-[#10C478]">
+                            {formatQty(c.toAmount)} {c.toAsset}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-num">
+                            {formatCryptoPrice(c.executionRate)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-num">
+                            {formatQty(c.feeAmount)} {c.feeAsset}
+                          </td>
+                          <td className="py-3 px-4 font-mono-num text-xs text-[#686D76] dark:text-[#7E828A]">
+                            {new Date(c.createdAt).toLocaleString()}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )
         ) : filteredTrades.length === 0 ? (
           <EmptyState
             title="No settled trades"
-            description="Executed liquidity venue fills appear here."
+            description="Executed internal trading desk fills appear here."
           />
         ) : (
           <div className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] overflow-hidden">
@@ -993,8 +1078,10 @@ export const AdminTransactionsPage: React.FC = () => {
             <option value="withdrawal_release">Withdrawal Releases</option>
             <option value="withdrawal_settle">Withdrawal Settlements</option>
             <option value="withdrawal_refund">Withdrawal Refunds</option>
-            <option value="spot_buy">Spot Buys</option>
-            <option value="spot_sell">Spot Sells</option>
+            <option value="spot_buy">Buy Orders</option>
+            <option value="spot_sell">Sell Orders</option>
+            <option value="crypto_convert">Crypto Conversions</option>
+            <option value="referral_reward">Referral Rewards</option>
             <option value="trading_fee">Trading Fees</option>
             <option value="adjustment">Ledger Adjustments</option>
             <option value="reversal">Ledger Reversals</option>

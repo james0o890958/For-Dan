@@ -275,8 +275,8 @@ test('evaluateTradingOrder enforces minimum order, insufficient balance, auth, K
     assetEnabled: true,
     baseAsset: 'BTC',
   });
-  assert.equal(unverifiedSell.canSubmitOrder, false);
-  assert.ok(unverifiedSell.blockingErrors.some((e) => /KYC/i.test(e)));
+  assert.equal(unverifiedSell.canSubmitOrder, true);
+  assert.equal(unverifiedSell.blockingErrors.length, 0);
 });
 
 test('partitionSpotOrders splits open vs historical orders and buildPairSelectorOptions filters cleanly', () => {

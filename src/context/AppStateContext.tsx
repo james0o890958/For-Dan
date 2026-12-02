@@ -31,17 +31,19 @@ import {
   type SpotTradeInput,
   type WithdrawalRequestInput,
 } from '../services/platformService';
-import { exchangeApi } from '../services/exchangeApi';
+import { exchangeApi, type ExecuteQuotePayload, type InventoryMovementRecord } from '../services/exchangeApi';
 import {
   INITIAL_PROVIDER_HEALTH,
   unconfiguredCustodyProvider,
-  unconfiguredLiquidityProvider,
 } from '../services/providerAdapters';
 import type {
   AccountStatus,
   AdminAuditLog,
+  AdminReferralsPayload,
   AppRole,
   Asset,
+  CompanyInventoryItem,
+  ConversionRecord,
   DepositAddress,
   DepositRecord,
   KycSubmission,
@@ -56,10 +58,13 @@ import type {
   NotificationCampaign,
   NotificationCategory,
   NotificationItem,
+  PriceQuoteRecord,
   Profile,
   ProviderHealth,
   ReceivingAddress,
   ReconciliationRun,
+  ReferralMePayload,
+  ReferralSettings,
   SpotOrder,
   Trade,
   TradingPair,
@@ -83,7 +88,6 @@ import {
   toggleReceivingAddressStatusRecord,
   upsertReceivingAddressRecord,
 } from '../utils/manualPurchaseEngine';
-import { REFERENCE_MARKET_QUOTES } from '../utils/overviewModel';
 import {
   calculateSpotBuyPreview,
   calculateSpotSellPreview,
@@ -149,6 +153,12 @@ interface AppStateContextValue {
   kycSubmissions: KycSubmission[];
   spotOrders: SpotOrder[];
   trades: Trade[];
+  conversions: ConversionRecord[];
+  companyInventory: CompanyInventoryItem[];
+  inventoryMovements: InventoryMovementRecord[];
+  referralSettings: ReferralSettings | null;
+  referralMe: ReferralMePayload | null;
+  adminReferrals: AdminReferralsPayload | null;
   ledgerTransactions: LedgerTransaction[];
   ledgerEntries: LedgerEntry[];
   notificationCampaigns: NotificationCampaign[];
@@ -167,23 +177,36 @@ interface AppStateContextValue {
   currentUserOrders: SpotOrder[];
   currentUserManualPurchaseOrders: ManualPurchaseOrder[];
   currentUserTrades: Trade[];
+  currentUserConversions: ConversionRecord[];
   currentUserTransactions: LedgerTransaction[];
   currentUserNotifications: NotificationItem[];
   unreadNotificationsCount: number;
 
   // Customer actions
-  updateCustomerProfile: (updates: { fullName: string; phone?: string; preferredLanguage: string }) => ActionResult;
-  toggleTwoFactor: (enabled: boolean) => ActionResult;
+  updateCustomerProfile: (updates: { fullName: string; phone?: string; preferredLanguage: string }) => Promise<ActionResult>;
+  toggleTwoFactor: (enabled: boolean) => Promise<ActionResult>;
   submitKyc: (payload: {
     fullName: string;
     country: string;
     documentType: 'National ID' | 'Passport' | 'Driver License';
     documentNumber: string;
-  }) => ActionResult;
+  }) => Promise<ActionResult>;
   requestDepositAddress: (payload: { assetSymbol: string; networkCode: string }) => Promise<ActionResult>;
   submitDeposit: (payload: { assetSymbol: string; networkCode: string; amount: number; txHash: string }) => Promise<ActionResult>;
-  requestWithdrawal: (input: WithdrawalRequestInput) => ActionResult;
-  cancelWithdrawal: (withdrawalId: string) => ActionResult;
+  requestWithdrawal: (input: WithdrawalRequestInput) => Promise<ActionResult>;
+  cancelWithdrawal: (withdrawalId: string) => Promise<ActionResult>;
+  requestTradeQuote: (input: {
+    kind: 'buy' | 'sell' | 'convert';
+    pairSymbol?: string;
+    fromAsset?: string;
+    toAsset?: string;
+    amount: number;
+  }) => Promise<ActionResult & { quote?: PriceQuoteRecord }>;
+  executeTradeQuote: (input: {
+    quoteId: string;
+    amount: number;
+    idempotencyKey?: string;
+  }) => Promise<ActionResult & { execution?: ExecuteQuotePayload }>;
   submitSpotOrder: (input: SpotTradeInput) => Promise<ActionResult>;
   createManualPurchaseOrder: (input: {
     pairSymbol: string;
@@ -199,12 +222,12 @@ interface AppStateContextValue {
     paymentNote?: string;
   }) => Promise<ActionResult & { order?: ManualPurchaseOrder }>;
   cancelManualPurchaseOrder: (orderId: string, reason?: string) => Promise<ActionResult>;
-  markNotificationRead: (notificationId: string) => void;
-  markAllNotificationsRead: () => void;
+  markNotificationRead: (notificationId: string) => Promise<void>;
+  markAllNotificationsRead: () => Promise<void>;
 
   // Admin actions
-  toggleCustomerAccountStatus: (customerUserId: string, nextStatus: AccountStatus, reason: string) => ActionResult;
-  reviewKyc: (submissionId: string, decision: 'approved' | 'rejected', rejectionReason?: string) => ActionResult;
+  toggleCustomerAccountStatus: (customerUserId: string, nextStatus: AccountStatus, reason: string) => Promise<ActionResult>;
+  reviewKyc: (submissionId: string, decision: 'approved' | 'rejected', rejectionReason?: string) => Promise<ActionResult>;
   confirmDepositFinality: (depositId: string, confirmations?: number) => Promise<ActionResult>;
   reviewDeposit: (depositId: string, decision: 'approved' | 'rejected', adminNote: string) => Promise<ActionResult>;
   assignDepositAddress: (payload: { userId: string; assetSymbol: string; networkCode: string; address: string; memoOrTag?: string }) => Promise<ActionResult>;
@@ -233,10 +256,10 @@ interface AppStateContextValue {
     adminRemark?: string;
     expectedVersion?: number;
   }) => Promise<ActionResult & { order?: ManualPurchaseOrder }>;
-  reviewWithdrawal: (withdrawalId: string, decision: 'approved' | 'rejected', note: string) => ActionResult;
+  reviewWithdrawal: (withdrawalId: string, decision: 'approved' | 'rejected', note: string) => Promise<ActionResult>;
   dispatchApprovedWithdrawal: (withdrawalId: string) => Promise<ActionResult>;
   finalizeWithdrawalRecord: (withdrawalId: string) => ActionResult;
-  refundFailedWithdrawal: (withdrawalId: string, reason: string) => ActionResult;
+  refundFailedWithdrawal: (withdrawalId: string, reason: string) => Promise<ActionResult>;
   updateNetworkConfig: (
     networkId: string,
     updates: {
@@ -248,14 +271,45 @@ interface AppStateContextValue {
       isDepositEnabled: boolean;
       isWithdrawalEnabled: boolean;
     }
-  ) => ActionResult;
-  createLedgerAdjustment: (input: LedgerAdjustmentInput) => ActionResult;
-  updateAsset: (assetId: string, updates: { isEnabled: boolean; name: string; description: string }) => ActionResult;
-  updateTradingPair: (pairId: string, updates: { isEnabled: boolean; feeRate: number; minOrderUsdt: number }) => ActionResult;
-  updateMarketSettings: (updates: { providerStatus: MarketDataStatus; refreshIntervalSeconds: number }) => ActionResult;
-  sendNotificationCampaign: (input: SendCampaignInput) => ActionResult;
-  updateAdminRole: (userId: string, nextRole: AppRole) => ActionResult;
-  runBalanceReconciliation: () => ActionResult;
+  ) => Promise<ActionResult>;
+  createLedgerAdjustment: (input: LedgerAdjustmentInput) => Promise<ActionResult>;
+  adjustCompanyInventory: (input: {
+    assetSymbol: string;
+    direction: 'credit' | 'debit' | 'config_only';
+    amount?: number;
+    note: string;
+    tradingEnabled?: boolean;
+    minThreshold?: number;
+  }) => Promise<ActionResult>;
+  updateAsset: (assetId: string, updates: { isEnabled: boolean; name: string; description: string }) => Promise<ActionResult>;
+  updateTradingPair: (
+    pairId: string,
+    updates: {
+      isEnabled: boolean;
+      feeRate: number;
+      minOrderUsdt: number;
+      maxOrderUsdt?: number;
+      buySpreadBps?: number;
+      sellSpreadBps?: number;
+      buyEnabled?: boolean;
+      sellEnabled?: boolean;
+    }
+  ) => Promise<ActionResult>;
+  updateMarketSettings: (updates: { providerStatus: MarketDataStatus; refreshIntervalSeconds: number }) => Promise<ActionResult>;
+  sendNotificationCampaign: (input: SendCampaignInput) => Promise<ActionResult>;
+  updateAdminRole: (userId: string, nextRole: AppRole) => Promise<ActionResult>;
+  runBalanceReconciliation: () => Promise<ActionResult>;
+  refreshAdminReferrals: (params?: { status?: string; q?: string }) => Promise<void>;
+  updateReferralSettings: (payload: {
+    isEnabled: boolean;
+    rewardAsset: string;
+    rewardAmount: number;
+  }) => Promise<ActionResult>;
+  decideReferral: (
+    referralId: string,
+    action: 'approve_reward' | 'mark_ineligible',
+    note?: string
+  ) => Promise<ActionResult>;
 }
 
 const AppStateContext = createContext<AppStateContextValue | null>(null);
@@ -304,7 +358,13 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>(INITIAL_WITHDRAWALS);
   const [kycSubmissions, setKycSubmissions] = useState<KycSubmission[]>(INITIAL_KYC_SUBMISSIONS);
   const [spotOrders, setSpotOrders] = useState<SpotOrder[]>(INITIAL_SPOT_ORDERS);
-  const [trades] = useState<Trade[]>(INITIAL_TRADES);
+  const [trades, setTrades] = useState<Trade[]>(INITIAL_TRADES);
+  const [conversions, setConversions] = useState<ConversionRecord[]>([]);
+  const [companyInventory, setCompanyInventory] = useState<CompanyInventoryItem[]>([]);
+  const [inventoryMovements, setInventoryMovements] = useState<InventoryMovementRecord[]>([]);
+  const [referralSettings, setReferralSettings] = useState<ReferralSettings | null>(null);
+  const [referralMe, setReferralMe] = useState<ReferralMePayload | null>(null);
+  const [adminReferrals, setAdminReferrals] = useState<AdminReferralsPayload | null>(null);
   const [ledgerTransactions, setLedgerTransactions] = useState<LedgerTransaction[]>(
     INITIAL_LEDGER_TRANSACTIONS
   );
@@ -437,6 +497,11 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           depAddrRes,
           recAddrRes,
           ordersRes,
+          bootstrapRes,
+          invRes,
+          tradingRes,
+          wdRes,
+          refRes,
         ] = await Promise.all([
           exchangeApi.fetchWalletSummary(),
           exchangeApi.fetchAdminCustomers(),
@@ -445,6 +510,11 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           exchangeApi.fetchAdminDepositAddresses(),
           exchangeApi.fetchAdminReceivingAddresses(),
           exchangeApi.fetchAdminPurchaseOrders(),
+          exchangeApi.fetchAdminBootstrap(),
+          exchangeApi.fetchAdminInventory(),
+          exchangeApi.fetchAdminTradingSummary(),
+          exchangeApi.fetchAdminWithdrawals(),
+          exchangeApi.fetchAdminReferrals(),
         ]);
 
         if (summaryRes.ok && summaryRes.data) {
@@ -452,6 +522,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (summaryRes.data.networks.length > 0) setNetworks(summaryRes.data.networks);
           if (summaryRes.data.tradingPairs.length > 0) setTradingPairs(summaryRes.data.tradingPairs);
           setNotifications(summaryRes.data.notifications);
+          if (summaryRes.data.marketSettings) setMarketSettings(summaryRes.data.marketSettings);
         }
         if (customersRes.ok && customersRes.data) {
           setProfiles(customersRes.data.profiles);
@@ -475,6 +546,30 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (ordersRes.ok && ordersRes.data) {
           setManualPurchaseOrders(ordersRes.data);
         }
+        if (bootstrapRes.ok && bootstrapRes.data) {
+          if (bootstrapRes.data.marketSettings) {
+            setMarketSettings(bootstrapRes.data.marketSettings);
+          }
+          setKycSubmissions(bootstrapRes.data.kycSubmissions);
+          setReconciliationRuns(bootstrapRes.data.reconciliationRuns);
+          setNotificationCampaigns(bootstrapRes.data.notificationCampaigns);
+        }
+        if (invRes.ok && invRes.data) {
+          setCompanyInventory(invRes.data.inventory);
+          setInventoryMovements(invRes.data.movements);
+        }
+        if (tradingRes.ok && tradingRes.data) {
+          setSpotOrders(tradingRes.data.spotOrders);
+          setTrades(tradingRes.data.trades);
+          setConversions(tradingRes.data.conversions);
+        }
+        if (wdRes.ok && wdRes.data) {
+          setWithdrawals(wdRes.data);
+        }
+        if (refRes.ok && refRes.data) {
+          setAdminReferrals(refRes.data);
+          setReferralSettings(refRes.data.settings);
+        }
 
         const firstFailure = [
           summaryRes,
@@ -484,17 +579,40 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           depAddrRes,
           recAddrRes,
           ordersRes,
+          bootstrapRes,
+          invRes,
+          tradingRes,
+          wdRes,
+          refRes,
         ].find((r) => !r.ok);
         if (firstFailure) {
           setBackendSyncError(firstFailure.message);
         }
       } else {
-        const [summaryRes, txRes, depositsRes, recAddrRes, ordersRes] = await Promise.all([
+        const [
+          summaryRes,
+          txRes,
+          depositsRes,
+          recAddrRes,
+          ordersRes,
+          spotOrdersRes,
+          tradesRes,
+          conversionsRes,
+          wdRes,
+          kycRes,
+          refRes,
+        ] = await Promise.all([
           exchangeApi.fetchWalletSummary(),
           exchangeApi.fetchTransactions(),
           exchangeApi.fetchCustomerDeposits(),
           exchangeApi.fetchCustomerReceivingAddresses(),
           exchangeApi.fetchCustomerPurchaseOrders(),
+          exchangeApi.fetchCustomerOrders(),
+          exchangeApi.fetchCustomerTrades(),
+          exchangeApi.fetchCustomerConversions(),
+          exchangeApi.fetchCustomerWithdrawals(),
+          exchangeApi.fetchCustomerKyc(),
+          exchangeApi.fetchMyReferrals(),
         ]);
 
         if (summaryRes.ok && summaryRes.data) {
@@ -515,6 +633,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (d.networks.length > 0) setNetworks(d.networks);
           if (d.tradingPairs.length > 0) setTradingPairs(d.tradingPairs);
           setNotifications(d.notifications);
+          if (d.marketSettings) setMarketSettings(d.marketSettings);
         }
         if (txRes.ok && txRes.data) {
           setLedgerTransactions(txRes.data.transactions);
@@ -529,10 +648,39 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (ordersRes.ok && ordersRes.data) {
           setManualPurchaseOrders(ordersRes.data);
         }
+        if (spotOrdersRes.ok && spotOrdersRes.data) {
+          setSpotOrders(spotOrdersRes.data);
+        }
+        if (tradesRes.ok && tradesRes.data) {
+          setTrades(tradesRes.data);
+        }
+        if (conversionsRes.ok && conversionsRes.data) {
+          setConversions(conversionsRes.data);
+        }
+        if (wdRes.ok && wdRes.data) {
+          setWithdrawals(wdRes.data);
+        }
+        if (kycRes.ok && kycRes.data) {
+          setKycSubmissions(kycRes.data);
+        }
+        if (refRes.ok && refRes.data) {
+          setReferralMe(refRes.data);
+          setReferralSettings(refRes.data.settings);
+        }
 
-        const firstFailure = [summaryRes, txRes, depositsRes, recAddrRes, ordersRes].find(
-          (r) => !r.ok
-        );
+        const firstFailure = [
+          summaryRes,
+          txRes,
+          depositsRes,
+          recAddrRes,
+          ordersRes,
+          spotOrdersRes,
+          tradesRes,
+          conversionsRes,
+          wdRes,
+          kycRes,
+          refRes,
+        ].find((r) => !r.ok);
         if (firstFailure) {
           setBackendSyncError(firstFailure.message);
         }
@@ -565,6 +713,12 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setWithdrawals([]);
     setKycSubmissions([]);
     setSpotOrders([]);
+    setTrades([]);
+    setConversions([]);
+    setCompanyInventory([]);
+    setInventoryMovements([]);
+    setReferralMe(null);
+    setAdminReferrals(null);
     setLedgerTransactions([]);
     setLedgerEntries([]);
     setNotifications([]);
@@ -579,6 +733,23 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   useEffect(() => {
     if (!backendMode || !currentUserId) return;
     void refreshAccountData();
+
+    const onVisibleOrFocus = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refreshAccountData();
+    };
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refreshAccountData();
+    }, 12_000);
+
+    document.addEventListener('visibilitychange', onVisibleOrFocus);
+    window.addEventListener('focus', onVisibleOrFocus);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibleOrFocus);
+      window.removeEventListener('focus', onVisibleOrFocus);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backendMode, currentUserId, currentRole]);
 
@@ -768,6 +939,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           phone: rawPhone || undefined,
           password: input.password,
           preferredLanguage: input.preferredLanguage || 'English',
+          referralCode: input.referralCode?.trim() || undefined,
         }),
       });
       const json = await res.json();
@@ -813,6 +985,13 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setWithdrawals(INITIAL_WITHDRAWALS);
     setKycSubmissions(INITIAL_KYC_SUBMISSIONS);
     setSpotOrders(INITIAL_SPOT_ORDERS);
+    setTrades(INITIAL_TRADES);
+    setConversions([]);
+    setCompanyInventory([]);
+    setInventoryMovements([]);
+    setReferralSettings(null);
+    setReferralMe(null);
+    setAdminReferrals(null);
     setLedgerTransactions(INITIAL_LEDGER_TRANSACTIONS);
     setLedgerEntries(INITIAL_LEDGER_ENTRIES);
     setNotifications(INITIAL_NOTIFICATIONS);
@@ -938,6 +1117,14 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [trades, currentUserId]
   );
 
+  const currentUserConversions = useMemo(
+    () =>
+      conversions
+        .filter((c) => c.userId === currentUserId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    [conversions, currentUserId]
+  );
+
   const currentUserTransactions = useMemo(
     () =>
       ledgerTransactions
@@ -959,11 +1146,11 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [currentUserNotifications]
   );
 
-  const updateCustomerProfile = (updates: {
+  const updateCustomerProfile = async (updates: {
     fullName: string;
     phone?: string;
     preferredLanguage: string;
-  }): ActionResult => {
+  }): Promise<ActionResult> => {
     if (!currentProfile) return { ok: false, message: 'Authentication required.' };
     if (!updates.fullName.trim()) {
       return { ok: false, message: 'Full name cannot be empty.' };
@@ -972,6 +1159,21 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (cleanPhone && !/^\+[1-9][0-9]{6,14}$/.test(cleanPhone)) {
       return { ok: false, message: 'Phone number must be in international E.164 format (e.g. +15550102030).' };
     }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.updateProfile({
+        fullName: updates.fullName.trim(),
+        phone: cleanPhone || null,
+        preferredLanguage: updates.preferredLanguage,
+      });
+      if (!apiRes.ok || !apiRes.data) {
+        return { ok: false, message: apiRes.message };
+      }
+      setLanguageState(apiRes.data.preferredLanguage);
+      await refreshAccountData();
+      return { ok: true, message: 'Profile details updated.' };
+    }
+
     setProfiles((prev) =>
       prev.map((p) =>
         p.id === currentProfile.id
@@ -988,8 +1190,21 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: 'Profile details updated.' };
   };
 
-  const toggleTwoFactor = (enabled: boolean): ActionResult => {
+  const toggleTwoFactor = async (enabled: boolean): Promise<ActionResult> => {
     if (!currentProfile) return { ok: false, message: 'Authentication required.' };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.setTwoFactorEnabled(enabled);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return {
+        ok: true,
+        message: apiRes.message || (enabled ? 'Two-Factor Authentication enabled.' : 'Two-Factor Authentication disabled.'),
+      };
+    }
+
     setProfiles((prev) =>
       prev.map((p) => (p.id === currentProfile.id ? { ...p, twoFactorEnabled: enabled } : p))
     );
@@ -1001,21 +1216,36 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   };
 
-  const submitKyc = (payload: {
+  const submitKyc = async (payload: {
     fullName: string;
     country: string;
     documentType: 'National ID' | 'Passport' | 'Driver License';
     documentNumber: string;
-  }): ActionResult => {
+  }): Promise<ActionResult> => {
     if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
     if (!payload.fullName.trim() || !payload.country.trim() || !payload.documentNumber.trim()) {
       return { ok: false, message: 'All identity verification fields are required.' };
     }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.submitKyc({
+        fullName: payload.fullName.trim(),
+        country: payload.country.trim(),
+        documentType: payload.documentType,
+        documentNumber: payload.documentNumber.trim(),
+      });
+      if (!apiRes.ok || !apiRes.data) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: 'KYC submission queued for compliance review.' };
+    }
+
     const now = new Date().toISOString();
     const submission: KycSubmission = {
       id: exchangeService.generateId('kyc'),
       userId: currentProfile.id,
-      providerName: 'Compliance Screening Queue (Phase C IDV Pending)',
+      providerName: 'Compliance Review Desk',
       sanctionsStatus: 'pending',
       livenessPassed: false,
       fullName: payload.fullName.trim(),
@@ -1263,8 +1493,29 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: `Successfully assigned ${newAddr.assetSymbol} (${newAddr.networkCode}) address to customer.` };
   };
 
-  const requestWithdrawal = (input: WithdrawalRequestInput): ActionResult => {
+  const requestWithdrawal = async (input: WithdrawalRequestInput): Promise<ActionResult> => {
     if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.submitWithdrawalRequest({
+        assetSymbol: input.assetSymbol,
+        networkCode: input.networkCode,
+        destinationAddress: input.destinationAddress,
+        memoOrTag: input.memoOrTag,
+        grossAmount: input.grossAmount,
+        twoFactorCode: input.twoFactorCode,
+        idempotencyKey: exchangeService.generateId('wd'),
+      });
+      if (!apiRes.ok || !apiRes.data) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return {
+        ok: true,
+        message: `Withdrawal request submitted (${apiRes.data.requiredApprovals === 2 ? 'Dual-admin' : 'Admin'} approval required). Funds moved to reserved balance.`,
+      };
+    }
+
     const net = networks.find(
       (n) => n.assetSymbol === input.assetSymbol && n.code === input.networkCode
     );
@@ -1379,8 +1630,18 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   };
 
-  const cancelWithdrawal = (withdrawalId: string): ActionResult => {
+  const cancelWithdrawal = async (withdrawalId: string): Promise<ActionResult> => {
     if (!currentProfile) return { ok: false, message: 'Authentication required.' };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.cancelWithdrawalRequest(withdrawalId);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: 'Withdrawal cancelled and reserved funds restored to available balance.' };
+    }
+
     const wd = withdrawals.find((w) => w.id === withdrawalId && w.userId === currentProfile.id);
     if (!wd) return { ok: false, message: 'Withdrawal record not found.' };
     if (wd.status !== 'REQUESTED' && wd.status !== 'RISK_REVIEW' && wd.status !== 'PENDING_ADMIN_APPROVAL') {
@@ -1406,11 +1667,62 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: 'Withdrawal cancelled and reserved funds restored to available balance.' };
   };
 
+  const requestTradeQuote = async (input: {
+    kind: 'buy' | 'sell' | 'convert';
+    pairSymbol?: string;
+    fromAsset?: string;
+    toAsset?: string;
+    amount: number;
+  }): Promise<ActionResult & { quote?: PriceQuoteRecord }> => {
+    if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
+    if (!backendMode) {
+      return { ok: false, message: 'Sign in with an active account to generate an executable quote.' };
+    }
+    const apiRes = await exchangeApi.requestTradingQuote(input);
+    if (!apiRes.ok || !apiRes.data) {
+      return { ok: false, message: apiRes.message };
+    }
+    return {
+      ok: true,
+      message: 'Live execution quote locked.',
+      quote: apiRes.data,
+    };
+  };
+
+  const executeTradeQuote = async (input: {
+    quoteId: string;
+    amount: number;
+    idempotencyKey?: string;
+  }): Promise<ActionResult & { execution?: ExecuteQuotePayload }> => {
+    if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
+    if (!backendMode) {
+      return { ok: false, message: 'Sign in with an active account to execute trades.' };
+    }
+    const idem = input.idempotencyKey?.trim() || exchangeService.generateId('exec');
+    const apiRes = await exchangeApi.executeTradingQuote({
+      quoteId: input.quoteId,
+      amount: input.amount,
+      idempotencyKey: idem,
+    });
+    if (!apiRes.ok || !apiRes.data) {
+      return { ok: false, message: apiRes.message };
+    }
+    await refreshAccountData();
+    const label =
+      apiRes.data.kind === 'convert' && apiRes.data.conversion
+        ? `Converted ${apiRes.data.conversion.fromAmount} ${apiRes.data.conversion.fromAsset} to ${apiRes.data.conversion.toAmount} ${apiRes.data.conversion.toAsset}.`
+        : apiRes.data.trade
+          ? `Executed ${apiRes.data.trade.side.toUpperCase()} ${apiRes.data.trade.baseQuantity} ${apiRes.data.trade.baseAsset} at ${apiRes.data.trade.executedPrice} ${apiRes.data.trade.quoteAsset}.`
+          : 'Trade executed successfully.';
+    return {
+      ok: true,
+      message: label,
+      execution: apiRes.data,
+    };
+  };
+
   const submitSpotOrder = async (input: SpotTradeInput): Promise<ActionResult> => {
     if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
-    if (input.side === 'sell' && currentProfile.kycStatus !== 'approved') {
-      return { ok: false, message: 'Approved KYC verification is required before selling assets.' };
-    }
     const pair = tradingPairs.find((p) => p.symbol === input.pairSymbol);
     if (!pair) return { ok: false, message: 'Selected trading pair not found.' };
 
@@ -1468,41 +1780,27 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return { ok: false, message: preview.error ?? 'Order validation failed.' };
     }
 
-    const venueResult = await unconfiguredLiquidityProvider.submitMarketOrder({
-      clientOrderId: exchangeService.generateId('ord'),
-      venueSymbol: pair.venueSymbol,
-      side: input.side,
-      requestedAmount: input.amountInput,
-    });
-
-    if (!venueResult.ok) {
-      const now = new Date().toISOString();
-      const rejectedOrder: SpotOrder = {
-        id: exchangeService.generateId('ord'),
-        userId: currentProfile.id,
+    if (backendMode && effectiveOrderType === 'MARKET') {
+      const quoteRes = await requestTradeQuote({
+        kind: input.side,
         pairSymbol: pair.symbol,
-        side: input.side,
-        orderType: effectiveOrderType,
-        limitPrice: effectiveOrderType === 'LIMIT' ? effectivePrice : null,
-        requestedAmount: input.amountInput,
-        reservedAsset: input.side === 'buy' ? 'USDT' : pair.baseAsset,
-        reservedAmount: 0,
-        filledBaseQty: 0,
-        filledQuoteAmount: 0,
-        feeUsdt: 0,
-        venueName: unconfiguredLiquidityProvider.providerName,
-        venueOrderId: null,
-        status: 'REJECTED',
-        rejectReason: venueResult.message,
-        idempotencyKey: `ord-rej-${Date.now()}`,
-        createdAt: now,
-        updatedAt: now,
-      };
-      setSpotOrders((prev) => [rejectedOrder, ...prev]);
-      return { ok: false, message: venueResult.message };
+        amount: input.amountInput,
+      });
+      if (!quoteRes.ok || !quoteRes.quote) {
+        return { ok: false, message: quoteRes.message };
+      }
+      const execRes = await executeTradeQuote({
+        quoteId: quoteRes.quote.id,
+        amount: input.amountInput,
+        idempotencyKey: exchangeService.generateId('ord'),
+      });
+      return { ok: execRes.ok, message: execRes.message };
     }
 
-    return { ok: true, message: 'Order submitted to liquidity venue.' };
+    return {
+      ok: false,
+      message: 'Instant internal trading settles Market orders against live server quotes.',
+    };
   };
 
   const pushSystemNotification = (
@@ -1556,9 +1854,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const baseAsset = pair ? assets.find((a) => a.symbol === pair.baseAsset) : undefined;
     const quoteAsset = pair ? assets.find((a) => a.symbol === pair.quoteAsset) : undefined;
     const market = pair ? marketPrices.find((m) => m.symbol === pair.symbol) : undefined;
-    const refFallback = pair ? REFERENCE_MARKET_QUOTES[pair.symbol]?.price ?? 0 : 0;
-    const referenceMarketPrice =
-      market && market.price > 0 ? market.price : refFallback;
+    const referenceMarketPrice = market && market.price > 0 ? market.price : 0;
 
     const selectedAddr = receivingAddresses.find((r) => r.id === input.receivingAddressId);
     const networkConfig = selectedAddr
@@ -2061,14 +2357,17 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   };
 
-  const markNotificationRead = (notificationId: string) => {
+  const markNotificationRead = async (notificationId: string): Promise<void> => {
     const now = new Date().toISOString();
     setNotifications((prev) =>
       prev.map((n) => (n.id === notificationId && !n.isRead ? { ...n, isRead: true, readAt: now } : n))
     );
+    if (backendMode) {
+      await exchangeApi.markNotificationRead(notificationId);
+    }
   };
 
-  const markAllNotificationsRead = () => {
+  const markAllNotificationsRead = async (): Promise<void> => {
     if (!currentUserId) return;
     const now = new Date().toISOString();
     setNotifications((prev) =>
@@ -2076,15 +2375,31 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         n.userId === currentUserId && !n.isRead ? { ...n, isRead: true, readAt: now } : n
       )
     );
+    if (backendMode) {
+      await exchangeApi.markAllNotificationsRead();
+    }
   };
 
   // Admin Operations
-  const toggleCustomerAccountStatus = (
+  const toggleCustomerAccountStatus = async (
     customerUserId: string,
     nextStatus: AccountStatus,
     reason: string
-  ): ActionResult => {
+  ): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.updateCustomerStatus(customerUserId, nextStatus);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return {
+        ok: true,
+        message: apiRes.message || `Customer account marked as ${nextStatus}.`,
+      };
+    }
+
     setProfiles((prev) =>
       prev.map((p) => (p.id === customerUserId ? { ...p, accountStatus: nextStatus } : p))
     );
@@ -2101,12 +2416,22 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   };
 
-  const reviewKyc = (
+  const reviewKyc = async (
     submissionId: string,
     decision: 'approved' | 'rejected',
     rejectionReason?: string
-  ): ActionResult => {
+  ): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.reviewAdminKyc(submissionId, decision, rejectionReason);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: `KYC submission ${decision}.` };
+    }
+
     const target = kycSubmissions.find((k) => k.id === submissionId);
     if (!target) return { ok: false, message: 'KYC submission not found.' };
     if (decision === 'rejected' && !rejectionReason?.trim()) {
@@ -2294,14 +2619,34 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: 'Verified deposit approved and credited once to ledger.' };
   };
 
-  const reviewWithdrawal = (
+  const reviewWithdrawal = async (
     withdrawalId: string,
     decision: 'approved' | 'rejected',
     note: string
-  ): ActionResult => {
+  ): Promise<ActionResult> => {
     if (!isAdmin || !currentUserId || !currentProfile) {
       return { ok: false, message: 'Admin permission required.' };
     }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.reviewAdminWithdrawal(withdrawalId, decision, note);
+      if (!apiRes.ok || !apiRes.data) {
+        await refreshAccountData();
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      if (decision === 'rejected') {
+        return { ok: true, message: 'Withdrawal rejected and reserved funds returned to available balance.' };
+      }
+      return {
+        ok: true,
+        message:
+          apiRes.data.status === 'APPROVED'
+            ? 'Withdrawal approved and queued for manual external settlement.'
+            : 'First approval recorded. Second distinct administrator approval required.',
+      };
+    }
+
     const target = withdrawals.find((w) => w.id === withdrawalId);
     if (!target) return { ok: false, message: 'Withdrawal record not found.' };
     const now = new Date().toISOString();
@@ -2365,7 +2710,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       ok: true,
       message:
         res.data.status === 'APPROVED'
-          ? 'Withdrawal approved and queued for custody broadcast.'
+          ? 'Withdrawal approved and awaiting manual external settlement.'
           : 'First approval recorded. Second distinct administrator approval required.',
     };
   };
@@ -2375,7 +2720,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const target = withdrawals.find((w) => w.id === withdrawalId);
     if (!target) return { ok: false, message: 'Withdrawal not found.' };
     if (target.status !== 'APPROVED') {
-      return { ok: false, message: 'Withdrawal must be APPROVED before custody dispatch.' };
+      return { ok: false, message: 'Withdrawal must be APPROVED before external payout.' };
     }
 
     const res = await unconfiguredCustodyProvider.submitWithdrawal({
@@ -2413,8 +2758,19 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: 'Withdrawal marked COMPLETED after on-chain finality.' };
   };
 
-  const refundFailedWithdrawal = (withdrawalId: string, reason: string): ActionResult => {
+  const refundFailedWithdrawal = async (withdrawalId: string, reason: string): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.refundAdminWithdrawal(withdrawalId, reason);
+      if (!apiRes.ok) {
+        await refreshAccountData();
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: 'Reserved withdrawal funds refunded to customer available balance.' };
+    }
+
     const target = withdrawals.find((w) => w.id === withdrawalId);
     if (!target) return { ok: false, message: 'Withdrawal not found.' };
     if (target.status !== 'FAILED' && target.status !== 'PROCESSING' && target.status !== 'APPROVED') {
@@ -2423,7 +2779,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const res = refundReservedWithdrawal({
       withdrawal: target,
       targetStatus: 'REFUNDED',
-      reason: reason.trim() || 'Failed custody broadcast refunded',
+      reason: reason.trim() || 'Reserved withdrawal refunded',
       balances: walletBalances,
       txId: exchangeService.generateId('ltx'),
       releaseEntryId: exchangeService.generateId('le'),
@@ -2442,12 +2798,12 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       affectedUserId: target.userId,
       recordType: 'withdrawals',
       recordId: withdrawalId,
-      details: `Refunded failed withdrawal of ${target.grossAmount} ${target.assetSymbol}. Reason: ${reason}`,
+      details: `Refunded withdrawal of ${target.grossAmount} ${target.assetSymbol}. Reason: ${reason}`,
     });
-    return { ok: true, message: 'Failed withdrawal refunded to customer available balance.' };
+    return { ok: true, message: 'Reserved withdrawal refunded to customer available balance.' };
   };
 
-  const updateNetworkConfig = (
+  const updateNetworkConfig = async (
     networkId: string,
     updates: {
       requiredConfirmations: number;
@@ -2458,11 +2814,21 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       isDepositEnabled: boolean;
       isWithdrawalEnabled: boolean;
     }
-  ): ActionResult => {
+  ): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
     if (updates.requiredConfirmations < 1 || updates.networkFee < 0 || updates.platformFee < 0) {
       return { ok: false, message: 'Confirmations must be >= 1 and fees cannot be negative.' };
     }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.updateAdminNetwork(networkId, updates);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: apiRes.message || 'Network configuration updated.' };
+    }
+
     const now = new Date().toISOString();
     setNetworks((prev) =>
       prev.map((n) => (n.id === networkId ? { ...n, ...updates, updatedAt: now } : n))
@@ -2477,7 +2843,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: 'Network configuration updated.' };
   };
 
-  const createLedgerAdjustment = (input: LedgerAdjustmentInput): ActionResult => {
+  const createLedgerAdjustment = async (input: LedgerAdjustmentInput): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
     const customer = customerProfiles.find((p) => p.publicUserId === input.publicUserId.trim());
     if (!customer) {
@@ -2488,6 +2854,25 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     if (!input.reasonCode.trim() || !input.sourceAccount.trim() || !input.summaryNote.trim()) {
       return { ok: false, message: 'Source account, reason code, and summary note are required.' };
+    }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.postAdminAdjustment({
+        userId: customer.id,
+        assetSymbol: input.assetSymbol,
+        direction: input.direction,
+        amount: input.amount,
+        reasonCode: input.reasonCode.trim(),
+        note: `${input.sourceAccount.trim()}${input.reversalOfTxId?.trim() ? ` [ref ${input.reversalOfTxId.trim()}]` : ''}: ${input.summaryNote.trim()}`,
+      });
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return {
+        ok: true,
+        message: `Immutable adjustment entry recorded for ${customer.fullName}.`,
+      };
     }
 
     const bal = walletBalances.find(
@@ -2567,11 +2952,44 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   };
 
-  const updateAsset = (
+  const adjustCompanyInventory = async (input: {
+    assetSymbol: string;
+    direction: 'credit' | 'debit' | 'config_only';
+    amount?: number;
+    note: string;
+    tradingEnabled?: boolean;
+    minThreshold?: number;
+  }): Promise<ActionResult> => {
+    if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
+    if (!backendMode) {
+      return { ok: false, message: 'Sign in with an administrator account connected to PostgreSQL to adjust inventory.' };
+    }
+    const apiRes = await exchangeApi.adjustCompanyInventory(input);
+    if (!apiRes.ok) {
+      return { ok: false, message: apiRes.message };
+    }
+    await refreshAccountData();
+    return {
+      ok: true,
+      message: apiRes.message || `Updated company inventory for ${input.assetSymbol}.`,
+    };
+  };
+
+  const updateAsset = async (
     assetId: string,
     updates: { isEnabled: boolean; name: string; description: string }
-  ): ActionResult => {
+  ): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.updateAdminAsset(assetId, updates);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: apiRes.message || 'Asset configuration updated.' };
+    }
+
     setAssets((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...updates } : a)));
     appendAudit({
       action: 'ASSET_UPDATED',
@@ -2583,14 +3001,33 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: 'Asset configuration updated.' };
   };
 
-  const updateTradingPair = (
+  const updateTradingPair = async (
     pairId: string,
-    updates: { isEnabled: boolean; feeRate: number; minOrderUsdt: number }
-  ): ActionResult => {
+    updates: {
+      isEnabled: boolean;
+      feeRate: number;
+      minOrderUsdt: number;
+      maxOrderUsdt?: number;
+      buySpreadBps?: number;
+      sellSpreadBps?: number;
+      buyEnabled?: boolean;
+      sellEnabled?: boolean;
+    }
+  ): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
     if (updates.feeRate < 0 || updates.feeRate > 0.05) {
       return { ok: false, message: 'Fee rate must be between 0% and 5%.' };
     }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.updateAdminPair(pairId, updates);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: apiRes.message || 'Trading pair configuration saved.' };
+    }
+
     setTradingPairs((prev) => prev.map((p) => (p.id === pairId ? { ...p, ...updates } : p)));
     appendAudit({
       action: 'TRADING_PAIR_UPDATED',
@@ -2602,17 +3039,21 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: 'Trading pair configuration saved.' };
   };
 
-  const updateMarketSettings = (updates: {
+  const updateMarketSettings = async (updates: {
     providerStatus: MarketDataStatus;
     refreshIntervalSeconds: number;
-  }): ActionResult => {
+  }): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
-    if (updates.providerStatus !== 'unavailable') {
-      return {
-        ok: false,
-        message: 'Live or delayed market feeds require external provider credentials in Phase C.',
-      };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.updateAdminMarketSettings(updates);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: apiRes.message || 'Market settings updated.' };
     }
+
     const now = new Date().toISOString();
     setMarketSettings((prev) => ({
       ...prev,
@@ -2628,18 +3069,38 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       affectedUserId: null,
       recordType: 'market_settings',
       recordId: 'global',
-      details: `Updated market settings (${updates.refreshIntervalSeconds}s refresh).`,
+      details: `Updated market settings (${updates.providerStatus}, ${updates.refreshIntervalSeconds}s refresh).`,
     });
     return { ok: true, message: 'Market settings updated.' };
   };
 
-  const sendNotificationCampaign = (input: SendCampaignInput): ActionResult => {
+  const sendNotificationCampaign = async (input: SendCampaignInput): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
     if (!input.title.trim() || !input.message.trim()) {
       return { ok: false, message: 'Title and message are required.' };
     }
     if (input.recipientUserIds.length === 0) {
       return { ok: false, message: 'Select at least one recipient.' };
+    }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.sendAdminNotificationCampaign({
+        title: input.title.trim(),
+        message: input.message.trim(),
+        category: input.category,
+        recipientType: input.recipientType,
+        kycFilter: input.kycFilter,
+        statusFilter: input.statusFilter,
+        individualUserId: input.individualUserId ?? (input.recipientType === 'individual' ? input.recipientUserIds[0] : undefined),
+      });
+      if (!apiRes.ok || !apiRes.data) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return {
+        ok: true,
+        message: `Notification sent to ${apiRes.data.recipientCount} recipient(s).`,
+      };
     }
 
     const now = new Date().toISOString();
@@ -2685,10 +3146,20 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   };
 
-  const updateAdminRole = (userId: string, nextRole: AppRole): ActionResult => {
+  const updateAdminRole = async (userId: string, nextRole: AppRole): Promise<ActionResult> => {
     if (currentRole !== 'super_admin') {
       return { ok: false, message: 'Only a Super Admin can modify administrator roles.' };
     }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.updateAdminUserRole(userId, nextRole);
+      if (!apiRes.ok) {
+        return { ok: false, message: apiRes.message };
+      }
+      await refreshAccountData();
+      return { ok: true, message: `Updated role to ${exchangeService.getRoleLabel(nextRole)}.` };
+    }
+
     setUserRoles((prev) =>
       prev.map((r) =>
         r.userId === userId ? { ...r, role: nextRole, assignedBy: currentUserId ?? 'admin-1' } : r
@@ -2704,8 +3175,23 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: `Updated role to ${exchangeService.getRoleLabel(nextRole)}.` };
   };
 
-  const runBalanceReconciliation = (): ActionResult => {
+  const runBalanceReconciliation = async (): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.runAdminReconciliation();
+      if (!apiRes.ok || !apiRes.data) {
+        return { ok: false, message: apiRes.message };
+      }
+      const runs = apiRes.data;
+      const allMatched = runs.every((r) => r.status === 'matched');
+      await refreshAccountData();
+      return {
+        ok: allMatched,
+        message: apiRes.message || (allMatched ? 'Ledger and inventory reconciliation matched.' : 'Reconciliation discrepancy detected.'),
+      };
+    }
+
     const totalWalletBalances = roundAmount(
       walletBalances.reduce((sum, b) => sum + b.available + b.reserved, 0),
       8
@@ -2738,6 +3224,54 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       details: run.details,
     });
     return { ok: diff === 0, message: run.details };
+  };
+
+  const refreshAdminReferrals = async (params?: { status?: string; q?: string }): Promise<void> => {
+    if (!isAdmin || !backendMode) return;
+    const res = await exchangeApi.fetchAdminReferrals(params);
+    if (res.ok && res.data) {
+      setAdminReferrals(res.data);
+      setReferralSettings(res.data.settings);
+    }
+  };
+
+  const updateReferralSettings = async (payload: {
+    isEnabled: boolean;
+    rewardAsset: string;
+    rewardAmount: number;
+  }): Promise<ActionResult> => {
+    if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
+    if (!backendMode) {
+      return { ok: false, message: 'Sign in with an administrator account to update referral settings.' };
+    }
+    const apiRes = await exchangeApi.updateReferralSettings(payload);
+    if (!apiRes.ok) {
+      return { ok: false, message: apiRes.message };
+    }
+    await refreshAccountData();
+    return { ok: true, message: apiRes.message || 'Referral settings updated.' };
+  };
+
+  const decideReferral = async (
+    referralId: string,
+    action: 'approve_reward' | 'mark_ineligible',
+    note?: string
+  ): Promise<ActionResult> => {
+    if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
+    if (!backendMode) {
+      return { ok: false, message: 'Sign in with an administrator account to review referrals.' };
+    }
+    const apiRes = await exchangeApi.decideReferral(referralId, { action, note });
+    if (!apiRes.ok) {
+      return { ok: false, message: apiRes.message };
+    }
+    await refreshAccountData();
+    return {
+      ok: true,
+      message:
+        apiRes.message ||
+        (action === 'approve_reward' ? 'Referral reward approved and credited.' : 'Referral marked ineligible.'),
+    };
   };
 
   const value: AppStateContextValue = {
@@ -2785,6 +3319,12 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     kycSubmissions,
     spotOrders,
     trades,
+    conversions,
+    companyInventory,
+    inventoryMovements,
+    referralSettings,
+    referralMe,
+    adminReferrals,
     ledgerTransactions,
     ledgerEntries,
     notificationCampaigns,
@@ -2801,6 +3341,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     currentUserOrders,
     currentUserManualPurchaseOrders,
     currentUserTrades,
+    currentUserConversions,
     currentUserTransactions,
     currentUserNotifications,
     unreadNotificationsCount,
@@ -2811,6 +3352,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     submitDeposit,
     requestWithdrawal,
     cancelWithdrawal,
+    requestTradeQuote,
+    executeTradeQuote,
     submitSpotOrder,
     createManualPurchaseOrder,
     submitManualPurchasePaymentDetails,
@@ -2832,12 +3375,16 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     refundFailedWithdrawal,
     updateNetworkConfig,
     createLedgerAdjustment,
+    adjustCompanyInventory,
     updateAsset,
     updateTradingPair,
     updateMarketSettings,
     sendNotificationCampaign,
     updateAdminRole,
     runBalanceReconciliation,
+    refreshAdminReferrals,
+    updateReferralSettings,
+    decideReferral,
   };
 
   return <AppStateContext.Provider value={value}>{children}</AppStateContext.Provider>;

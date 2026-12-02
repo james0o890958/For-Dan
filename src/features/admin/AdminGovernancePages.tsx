@@ -62,8 +62,8 @@ export const AdminRolesPage: React.FC = () => {
                         aria-label={`Assign role for ${row.profile?.fullName}`}
                         disabled={currentRole !== 'super_admin'}
                         value={row.role}
-                        onChange={(e) => {
-                          const res = updateAdminRole(row.userId, e.target.value as AppRole);
+                        onChange={async (e) => {
+                          const res = await updateAdminRole(row.userId, e.target.value as AppRole);
                           setMsg({ ok: res.ok, text: res.message });
                         }}
                         className="h-9 px-3 rounded-lg bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs disabled:opacity-50"

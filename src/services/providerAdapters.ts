@@ -92,19 +92,19 @@ export interface IKycProvider {
 }
 
 /**
- * Phase A Boundary Adapters:
+ * Integration Boundary Adapters:
  * Explicitly return PROVIDER_NOT_CONFIGURED rather than fabricating addresses,
- * transactions, balances, or exchange executions.
+ * transactions, balances, or external executions.
  */
 export const unconfiguredCustodyProvider: ICustodyProvider = {
-  providerName: 'Institutional MPC Custody (Unconfigured)',
+  providerName: 'External Custody Vault (Manual Settlement)',
   isConfigured: false,
   async getOrCreateDepositAddress() {
     return {
       ok: false,
       code: 'PROVIDER_NOT_CONFIGURED',
       message:
-        'Custody provider credentials are not configured yet (Phase D). Real deposit addresses cannot be generated in Phase A.',
+        'Automated custody address provisioning is not enabled. Assigned platform addresses are managed in Operations.',
     };
   },
   async submitWithdrawal() {
@@ -112,33 +112,32 @@ export const unconfiguredCustodyProvider: ICustodyProvider = {
       ok: false,
       code: 'PROVIDER_NOT_CONFIGURED',
       message:
-        'Custody MPC signer is not configured yet (Phase D). Real blockchain payouts cannot be broadcast in Phase A.',
+        'Automated MPC broadcast is not enabled. Approved withdrawals are settled manually by Finance Operations.',
     };
   },
 };
 
 export const unconfiguredLiquidityProvider: ILiquidityProvider = {
-  providerName: 'Spot Liquidity Venue (Unconfigured)',
+  providerName: 'Internal Company Inventory Desk',
   isConfigured: false,
   async submitMarketOrder() {
     return {
       ok: false,
       code: 'PROVIDER_NOT_CONFIGURED',
       message:
-        'External exchange / liquidity provider credentials are not configured yet (Phase D). Spot orders require an active venue.',
+        'External order routing is disabled. Instant trades execute against internal platform inventory.',
     };
   },
 };
 
 export const unconfiguredMarketDataProvider: IMarketDataProvider = {
-  providerName: 'Exchange Market Data Feed (Unconfigured)',
+  providerName: 'Kraken Public Market Feed',
   isConfigured: false,
   async fetchLatestQuotes() {
     return {
       ok: false,
       code: 'PROVIDER_NOT_CONFIGURED',
-      message:
-        'Live market data feed credentials are not configured yet (Phase C).',
+      message: 'Live market quotes are currently unavailable.',
     };
   },
 };
@@ -146,47 +145,47 @@ export const unconfiguredMarketDataProvider: IMarketDataProvider = {
 export const INITIAL_PROVIDER_HEALTH: ProviderHealth[] = [
   {
     id: 'prov-market',
-    name: 'Market Data Feed (WebSocket / REST)',
+    name: 'Kraken Public Market Data (REST)',
     category: 'market_data',
-    status: 'not_configured',
-    requiredPhase: 'Phase C',
-    details: 'Awaiting external exchange/aggregator feed credentials.',
+    status: 'connected',
+    requiredPhase: 'Active',
+    details: 'Live 24h tickers, candles, order book depth, and recent trades via Kraken public API.',
     lastCheckedAt: null,
   },
   {
     id: 'prov-custody',
-    name: 'Institutional Custody & MPC Signer',
+    name: 'External Custody & Automated Payouts',
     category: 'custody',
     status: 'not_configured',
-    requiredPhase: 'Phase D',
-    details: 'Awaiting Fireblocks / BitGo / Copper vault policy & API credentials.',
+    requiredPhase: 'Manual Operations',
+    details: 'Deposit addresses and withdrawal settlements are reviewed and processed manually by platform admins.',
     lastCheckedAt: null,
   },
   {
     id: 'prov-liquidity',
-    name: 'Spot Liquidity & OMS Execution Venue',
+    name: 'Internal Desk & Company Inventory',
     category: 'liquidity',
-    status: 'not_configured',
-    requiredPhase: 'Phase D',
-    details: 'Awaiting institutional exchange sub-account & execution API keys.',
+    status: 'connected',
+    requiredPhase: 'Active',
+    details: 'Instant Buy, Sell, and Convert orders settle atomically against tracked company inventory.',
     lastCheckedAt: null,
   },
   {
     id: 'prov-kyt',
-    name: 'Blockchain Indexer & KYT Screening',
+    name: 'Transaction Verification & Compliance Desk',
     category: 'kyt_indexer',
     status: 'not_configured',
-    requiredPhase: 'Phase C',
-    details: 'Awaiting RPC node & Chainalysis / Elliptic / TRM screening keys.',
+    requiredPhase: 'Manual Operations',
+    details: 'Deposits and withdrawal risk checks are audited manually in Admin Operations.',
     lastCheckedAt: null,
   },
   {
     id: 'prov-kyc',
-    name: 'Identity Verification (KYC) & Sanctions',
+    name: 'Identity Verification (KYC) Review Desk',
     category: 'kyc_sanctions',
-    status: 'not_configured',
-    requiredPhase: 'Phase C',
-    details: 'Awaiting Sumsub / Onfido / Persona verification credentials.',
+    status: 'connected',
+    requiredPhase: 'Active',
+    details: 'Customer identity documents are submitted and reviewed directly in Compliance Operations.',
     lastCheckedAt: null,
   },
 ];

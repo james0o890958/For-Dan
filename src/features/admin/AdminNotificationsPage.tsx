@@ -112,14 +112,17 @@ export const AdminNotificationsPage: React.FC = () => {
     setConfirmOpen(true);
   };
 
-  const handleConfirmSend = () => {
-    const res = sendNotificationCampaign({
+  const handleConfirmSend = async () => {
+    const res = await sendNotificationCampaign({
       title,
       message,
       category,
       recipientType,
       recipientUserIds: resolvedRecipients.map((r) => r.id),
       filterSummary,
+      kycFilter: recipientType === 'selected_group' ? kycFilter : undefined,
+      statusFilter: recipientType === 'selected_group' ? accountStatusFilter : undefined,
+      individualUserId: recipientType === 'individual' ? individualUserId : undefined,
     });
     setConfirmOpen(false);
     setFeedback({ ok: res.ok, text: res.message });

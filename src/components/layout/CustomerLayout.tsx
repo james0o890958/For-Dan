@@ -9,6 +9,7 @@ import {
   CandlestickChart,
   CheckCheck,
   ChevronDown,
+  Gift,
   Globe,
   LayoutDashboard,
   LogIn,
@@ -47,6 +48,7 @@ const MAIN_NAV: NavItemConfig[] = [
   { to: '/deposit', label: 'Deposit', icon: ArrowDownToLine, matchPaths: ['/deposit'] },
   { to: '/withdraw', label: 'Withdraw', icon: ArrowUpFromLine, matchPaths: ['/withdraw'] },
   { to: '/transactions', label: 'Transactions', icon: ReceiptText, matchPaths: ['/transactions'] },
+  { to: '/referrals', label: 'Referrals', icon: Gift, matchPaths: ['/referrals'] },
   { to: '/settings', label: 'Settings', icon: Settings, matchPaths: ['/settings'] },
 ];
 
@@ -521,7 +523,9 @@ export const CustomerLayout: React.FC<{
                     {currentProfile && unreadNotificationsCount > 0 && (
                       <button
                         type="button"
-                        onClick={markAllNotificationsRead}
+                        onClick={() => {
+                          void markAllNotificationsRead();
+                        }}
                         className="inline-flex items-center gap-1 text-[11px] font-medium text-[#004AE2] dark:text-[#60A5FA] hover:underline"
                       >
                         <CheckCheck className="w-3.5 h-3.5" />
@@ -550,7 +554,7 @@ export const CustomerLayout: React.FC<{
                           key={item.id}
                           type="button"
                           onClick={() => {
-                            markNotificationRead(item.id);
+                            void markNotificationRead(item.id);
                             setNotifOpen(false);
                             navigate('/notifications');
                           }}

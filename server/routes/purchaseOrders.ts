@@ -25,7 +25,7 @@ import {
   upsertReceivingAddressRecord,
   cancelManualPurchaseOrderRecord,
 } from '../../src/utils/manualPurchaseEngine';
-import { REFERENCE_MARKET_QUOTES } from '../../src/utils/overviewModel';
+import { getVerifiedLivePrice } from '../services/marketFeed';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -473,7 +473,7 @@ function createPgPurchaseOrderStore(storeOptions?: {
           });
           if (Number.isFinite(dbPrice) && dbPrice > 0) return dbPrice;
         } catch {
-          // fallback below
+          // ignore DB read failure
         }
         return 0;
       };
@@ -483,25 +483,15 @@ function createPgPurchaseOrderStore(storeOptions?: {
         if (dbPrice > 0) return dbPrice;
       }
 
-      const venueSymbol = symbol.replace('/', '').toUpperCase();
-      try {
-        const res = await fetch(
-          `https://data-api.binance.vision/api/v3/ticker/price?symbol=${encodeURIComponent(venueSymbol)}`,
-          { signal: AbortSignal.timeout(4000) }
-        );
-        if (res.ok) {
-          const payload = (await res.json()) as { price?: string };
-          const price = Number(payload.price);
-          if (Number.isFinite(price) && price > 0) return price;
-        }
-      } catch {
-        // fallback to DB / reference quote below
+      const live = await getVerifiedLivePrice(symbol, {
+        preferDbPrice: storeOptions?.preferDbPrice,
+      });
+      if (live.ok) {
+        return live.price;
       }
 
       const dbPrice = await readDbPrice();
-      if (dbPrice > 0) return dbPrice;
-
-      return REFERENCE_MARKET_QUOTES[symbol]?.price ?? 0;
+      return dbPrice > 0 ? dbPrice : 0;
     },
 
     async getCustomerAccountStatus(userId: string) {

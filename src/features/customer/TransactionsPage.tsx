@@ -16,6 +16,8 @@ const TYPE_LABELS: Record<'all' | LedgerTransactionType, string> = {
   withdrawal_refund: 'Withdrawal Refund',
   spot_buy: 'Buy Trades',
   spot_sell: 'Sell Trades',
+  crypto_convert: 'Crypto Convert',
+  referral_reward: 'Referral Reward',
   trading_fee: 'Trading Fees',
   adjustment: 'Adjustments',
   reversal: 'Reversals',

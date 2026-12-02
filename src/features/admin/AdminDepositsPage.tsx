@@ -81,10 +81,10 @@ export const AdminDepositsPage: React.FC = () => {
     });
   };
 
-  const handleSaveNetwork = (e: React.FormEvent) => {
+  const handleSaveNetwork = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingNetId) return;
-    const res = updateNetworkConfig(editingNetId, netForm);
+    const res = await updateNetworkConfig(editingNetId, netForm);
     setFeedback({ ok: res.ok, text: res.message });
     if (res.ok) setEditingNetId(null);
   };
@@ -184,7 +184,7 @@ export const AdminDepositsPage: React.FC = () => {
               {activeQueue.length === 0 ? (
                 <EmptyState
                   title="No pending on-chain deposits"
-                  description="Inbound deposits detected by the blockchain indexer / custody webhooks (Phase C/D) appear here for verification review."
+                  description="Inbound customer deposit submissions and verified blockchain transactions appear here for compliance review."
                 />
               ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

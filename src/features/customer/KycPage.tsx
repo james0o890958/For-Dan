@@ -40,13 +40,13 @@ export const KycPage: React.FC = () => {
   const canSubmit =
     currentProfile.kycStatus === 'not_submitted' || currentProfile.kycStatus === 'rejected';
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fullName.trim() || !country.trim() || !documentNumber.trim() || !dateOfBirth.trim() || !residentialAddress.trim()) {
       setFeedback({ ok: false, text: 'Please complete all required identity and address fields.' });
       return;
     }
-    const res = submitKyc({
+    const res = await submitKyc({
       fullName,
       country,
       documentType,

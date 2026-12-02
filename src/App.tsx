@@ -19,6 +19,7 @@ import {
   NotificationsPage,
   SettingsPage,
 } from './features/customer/NotificationsAndSettingsPages';
+import { ReferralsPage } from './features/customer/ReferralsPage';
 import { AdminDashboardPage } from './features/admin/AdminDashboardPage';
 import { AdminCustomersPage } from './features/admin/AdminCustomersPage';
 import { AdminKycPage } from './features/admin/AdminKycPage';
@@ -40,6 +41,7 @@ import {
   AdminAuditLogsPage,
   AdminRolesPage,
 } from './features/admin/AdminGovernancePages';
+import { AdminReferralsPage } from './features/admin/AdminReferralsPage';
 
 export default function App() {
   return (
@@ -66,6 +68,7 @@ export default function App() {
           <Route path="/portfolio" element={<PortfolioPage />} />
           <Route path="/transactions" element={<TransactionsPage />} />
           <Route path="/kyc" element={<KycPage />} />
+          <Route path="/referrals" element={<ReferralsPage />} />
           <Route path="/notifications" element={<NotificationsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
 
@@ -82,6 +85,7 @@ export default function App() {
           <Route path="/admin/trades" element={<AdminTradesPage />} />
           <Route path="/admin/transactions" element={<AdminTransactionsPage />} />
           <Route path="/admin/notifications" element={<AdminNotificationsPage />} />
+          <Route path="/admin/referrals" element={<AdminReferralsPage />} />
           <Route path="/admin/admins" element={<AdminRolesPage />} />
           <Route path="/admin/audit-logs" element={<AdminAuditLogsPage />} />
           <Route path="/admin/security" element={<AdminSecurityPage />} />

@@ -277,6 +277,7 @@ test('Phase 1 (006): passes structural SQL validation, ordering after 005, and s
     '007_account_closure_concurrency_and_approval_hardening.sql',
     '008_closed_account_integrity_hardening.sql',
     '009_manual_crypto_purchases.sql',
+    '010_simplified_platform_upgrade.sql',
   ]);
 
   for (const fn of [
@@ -649,4 +650,55 @@ test('Phase 2.5 (009) [STATIC SQL]: validates manual purchase schema, duplicate 
     /CREATE TRIGGER trg_prevent_delete_manual_purchase_orders\s+BEFORE DELETE ON public\.manual_purchase_orders/i
   );
 });
+
+test('Simplified Platform Upgrade (010) [STATIC SQL]: validates conversions, market_settings, referrals schema, RLS, search_path, and KYC gate removal', async () => {
+  const m010 = await readMigration('010_simplified_platform_upgrade.sql');
+  assert.ok(m010.trim().length > 0, '010_simplified_platform_upgrade.sql must not be empty');
+  checkBalancedDelimiters(m010);
+
+  for (const table of [
+    'conversions',
+    'market_settings',
+    'referral_settings',
+    'referrals',
+    'referral_rewards',
+  ]) {
+    assert.match(
+      m010,
+      new RegExp(`CREATE TABLE IF NOT EXISTS public\\.${table}`, 'i'),
+      `Missing table ${table} in 010`
+    );
+    assert.match(
+      m010,
+      new RegExp(`ALTER TABLE public\\.${table} ENABLE ROW LEVEL SECURITY;`, 'i'),
+      `Missing ENABLE ROW LEVEL SECURITY for ${table}`
+    );
+  }
+
+  for (const fn of [
+    'generate_referral_code',
+    'handle_new_auth_user',
+    'guard_profile_referral_immutability',
+    'enforce_manual_purchase_order_rules',
+    'guard_closed_account_obligation_write',
+  ]) {
+    assert.match(
+      m010,
+      new RegExp(`CREATE OR REPLACE FUNCTION public\\.${fn}[\\s\\S]*?SET search_path = public`, 'i')
+    );
+    assert.match(
+      m010,
+      new RegExp(`REVOKE ALL ON FUNCTION public\\.${fn}\\(\\) FROM PUBLIC, anon, authenticated;`, 'i')
+    );
+  }
+
+  assert.match(m010, /'crypto_convert'/);
+  assert.match(m010, /'referral_reward'/);
+  assert.match(m010, /'Referral'/);
+  assert.doesNotMatch(
+    m010.match(/CREATE OR REPLACE FUNCTION public\.enforce_manual_purchase_order_rules[\s\S]*?\$\$;/i)?.[0] ?? '',
+    /v_kyc_status <> 'approved'/i
+  );
+});
+
 

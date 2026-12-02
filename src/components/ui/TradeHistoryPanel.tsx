@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
 import type {
+  ConversionRecord,
   ManualPurchaseOrder,
   PublicMarketTrade,
   SpotOrder,
@@ -17,7 +18,8 @@ type HistoryTab =
   | 'purchase_orders'
   | 'open_orders'
   | 'order_history'
-  | 'my_trades';
+  | 'my_trades'
+  | 'conversions';
 
 function formatClockTime(iso: string): string {
   const d = new Date(iso);
@@ -49,6 +51,7 @@ export const TradeHistoryPanel: React.FC<{
   userTrades?: Trade[];
   userOrders?: SpotOrder[];
   userManualOrders?: ManualPurchaseOrder[];
+  userConversions?: ConversionRecord[];
   isAuthenticated?: boolean;
   onSelectPrice?: (price: number, side: TradeSide) => void;
   onInspectManualOrder?: (order: ManualPurchaseOrder) => void;
@@ -58,6 +61,7 @@ export const TradeHistoryPanel: React.FC<{
   userTrades = [],
   userOrders = [],
   userManualOrders = [],
+  userConversions = [],
   isAuthenticated = false,
   onSelectPrice,
   onInspectManualOrder,
@@ -235,6 +239,19 @@ export const TradeHistoryPanel: React.FC<{
             >
               Trade History ({userTrades.length})
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'conversions'}
+              onClick={() => setActiveTab('conversions')}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                activeTab === 'conversions'
+                  ? 'bg-[#004AE2] text-white'
+                  : 'bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8] hover:text-[#111214] dark:hover:text-white'
+              }`}
+            >
+              Conversions ({userConversions.length})
+            </button>
           </div>
         ) : (
           <div>
@@ -251,8 +268,8 @@ export const TradeHistoryPanel: React.FC<{
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          {showAccountTabs && activeTab !== 'market_trades' && (
+          <div className="flex flex-wrap items-center gap-2">
+          {showAccountTabs && activeTab !== 'market_trades' && activeTab !== 'conversions' && (
             <>
               <div className="flex items-center gap-1 bg-[#E8EAEE] dark:bg-[#242528] p-0.5 rounded-md">
                 <button
@@ -510,7 +527,7 @@ export const TradeHistoryPanel: React.FC<{
                 No Open Orders
               </p>
               <p className="mt-1 text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                Open orders will appear here once external liquidity routing is configured.
+                Open orders will appear here when pending.
               </p>
             </div>
           ) : (
@@ -706,6 +723,77 @@ export const TradeHistoryPanel: React.FC<{
                       <td className="py-2.5 pr-3 text-right font-semibold">{formatUsdt(t.totalUsdt)}</td>
                       <td className="py-2.5 text-right text-[#686D76] dark:text-[#7E828A]">
                         {t.venueTradeId}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 5: Crypto Conversions */}
+      {showAccountTabs && activeTab === 'conversions' && (
+        <div data-testid="conversions-history-list">
+          {!isAuthenticated ? (
+            <div className="py-8 text-center space-y-2">
+              <p className="text-xs font-medium text-[#686D76] dark:text-[#7E828A]">
+                Sign in to view your asset conversion history.
+              </p>
+              <Link
+                to="/login"
+                className="inline-flex px-4 py-2 rounded-lg bg-[#004AE2] text-white text-xs font-semibold"
+              >
+                Sign in
+              </Link>
+            </div>
+          ) : userConversions.length === 0 ? (
+            <div className="py-8 px-4 text-center rounded-lg bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A]">
+              <p className="text-xs font-semibold text-[#111214] dark:text-[#F4F5F7]">
+                No Asset Conversions
+              </p>
+              <p className="mt-1 text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                Instant asset-to-asset conversions executed from the Convert tab appear here.
+              </p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-[#686D76] dark:text-[#7E828A] border-b border-[#E2E4E9] dark:border-[#22242A]">
+                    <th className="py-2 pr-3 font-medium">Time</th>
+                    <th className="py-2 pr-3 font-medium">Conversion</th>
+                    <th className="py-2 pr-3 font-medium text-right">Paid</th>
+                    <th className="py-2 pr-3 font-medium text-right">Received</th>
+                    <th className="py-2 pr-3 font-medium text-right">Exec. Rate</th>
+                    <th className="py-2 pr-3 font-medium text-right">Fee</th>
+                    <th className="py-2 font-medium text-right">Ref</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23] font-mono-num">
+                  {userConversions.map((c) => (
+                    <tr key={c.id}>
+                      <td className="py-2.5 pr-3 text-[#686D76] dark:text-[#7E828A] whitespace-nowrap">
+                        {formatDateTime(c.createdAt)}
+                      </td>
+                      <td className="py-2.5 pr-3 font-sans font-semibold text-[#111214] dark:text-[#F4F5F7]">
+                        {c.fromAsset} &rarr; {c.toAsset}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right">
+                        {formatQty(c.fromAmount, 6)} {c.fromAsset}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-semibold text-[#10C478]">
+                        +{formatQty(c.toAmount, 6)} {c.toAsset}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right">
+                        1 {c.fromAsset} = {formatCryptoPrice(c.executionRate)} {c.toAsset}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right">
+                        {formatQty(c.feeAmount, 6)} {c.feeAsset}
+                      </td>
+                      <td className="py-2.5 text-right text-[#686D76] dark:text-[#7E828A]">
+                        {c.id.slice(0, 12)}
                       </td>
                     </tr>
                   ))}

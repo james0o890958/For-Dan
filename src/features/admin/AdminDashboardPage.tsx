@@ -98,7 +98,7 @@ export const AdminDashboardPage: React.FC = () => {
             <div>
               <h2 className="text-sm font-semibold">Infrastructure & External Provider Health</h2>
               <p className="text-xs text-[#686D76] dark:text-[#7E828A] mt-0.5">
-                Live external integrations remain unconfigured in Phase A architecture until custody, liquidity, market data, and KYC providers are wired.
+                Real-time platform service health covering market feeds, internal trading inventory, KYC review, and manual custody operations.
               </p>
             </div>
             <Link

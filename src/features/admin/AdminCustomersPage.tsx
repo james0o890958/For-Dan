@@ -66,10 +66,10 @@ export const AdminCustomersPage: React.FC = () => {
     [activeCustomer, trades]
   );
 
-  const handleConfirmToggle = () => {
+  const handleConfirmToggle = async () => {
     if (!confirmTarget) return;
     const nextStatus = confirmTarget.accountStatus === 'active' ? 'suspended' : 'active';
-    const res = toggleCustomerAccountStatus(
+    const res = await toggleCustomerAccountStatus(
       confirmTarget.id,
       nextStatus,
       nextStatus === 'suspended' ? 'Suspended by administrator' : 'Reactivated by administrator'
@@ -300,7 +300,7 @@ export const AdminCustomersPage: React.FC = () => {
         }
         description={
           confirmTarget?.accountStatus === 'active'
-            ? 'Suspended customers cannot request deposit addresses, submit withdrawals, or execute spot trades.'
+            ? 'Suspended customers cannot request deposit addresses, submit withdrawals, or execute trades.'
             : 'Reactivating this account restores operational permissions (subject to KYC and 2FA requirements).'
         }
         details={

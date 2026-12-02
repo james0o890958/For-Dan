@@ -21,7 +21,13 @@ import {
 } from '../middleware/security';
 import { getSupabaseAdminClient, getSupabaseAuthClient } from '../supabase';
 import { normalizePhoneNumber, parseLoginIdentifier } from '../services/phone';
+import { extractServerConnectionContext } from '../services/connectionContext';
 import { captureAndRecordAuthSecurityEvent } from '../services/securityEvents';
+import {
+  generateCandidateReferralCode,
+  normalizeReferralCodeInput,
+  processRegistrationReferral,
+} from './referrals';
 import type { AccountStatus, AppRole, KycStatus } from '../../src/types/domain';
 
 function generateCandidatePublicUserId(): string {
@@ -40,6 +46,7 @@ async function fetchAccountSnapshot(userId: string) {
     account_status: AccountStatus;
     kyc_status: KycStatus;
     preferred_language: string;
+    referral_code: string | null;
     created_at: string;
   }>(
     `
@@ -53,6 +60,7 @@ async function fetchAccountSnapshot(userId: string) {
       account_status,
       kyc_status,
       preferred_language,
+      referral_code,
       created_at::text AS created_at
     FROM public.profiles
     WHERE id = $1
@@ -125,6 +133,7 @@ async function fetchAccountSnapshot(userId: string) {
       accountStatus: p.account_status,
       kycStatus: p.kyc_status,
       preferredLanguage: p.preferred_language,
+      referralCode: p.referral_code ?? null,
       createdAt: p.created_at,
     },
     role: roleRes.rows[0]?.role ?? ('customer' as AppRole),
@@ -306,13 +315,14 @@ export function createAuthRouterWithLimiters(
     registerLimiter.middleware,
     ensureBackendReady,
     asyncHandler(async (req, res) => {
-      const { fullName, email, phone, password, preferredLanguage } = req.body ?? {};
+      const { fullName, email, phone, password, preferredLanguage, referralCode } = req.body ?? {};
       const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
       const cleanName = typeof fullName === 'string' ? fullName.trim() : '';
       const cleanLang =
         typeof preferredLanguage === 'string' && preferredLanguage.trim()
           ? preferredLanguage.trim()
           : 'English';
+      const normalizedReferralCode = normalizeReferralCodeInput(referralCode);
 
       const phoneResult = normalizePhoneNumber(phone);
       if (phoneResult.ok === false) {
@@ -371,6 +381,27 @@ export function createAuthRouterWithLimiters(
         }
       }
 
+      let inviterUserId: string | null = null;
+      if (normalizedReferralCode) {
+        const inviterRes = await dbQuery<{ id: string; account_status: AccountStatus }>(
+          `SELECT id, account_status
+           FROM public.profiles
+           WHERE UPPER(referral_code) = $1
+           LIMIT 1`,
+          [normalizedReferralCode]
+        );
+        const inviter = inviterRes.rows[0];
+        if (!inviter || inviter.account_status !== 'active') {
+          res.status(400).json({
+            ok: false,
+            code: 'INVALID_REFERRAL_CODE',
+            message: 'The entered referral code is invalid or belongs to an inactive account.',
+          });
+          return;
+        }
+        inviterUserId = inviter.id;
+      }
+
       const createdAuth = await supabaseAdmin.auth.admin.createUser({
         email: cleanEmail,
         password,
@@ -397,6 +428,22 @@ export function createAuthRouterWithLimiters(
       }
 
       const authUserId = createdAuth.data.user.id;
+      if (inviterUserId && inviterUserId === authUserId) {
+        try {
+          await supabaseAdmin.auth.admin.deleteUser(authUserId);
+        } catch {
+          // best-effort rollback
+        }
+        res.status(400).json({
+          ok: false,
+          code: 'SELF_REFERRAL_FORBIDDEN',
+          message: 'Self-referrals are not permitted.',
+        });
+        return;
+      }
+
+      const connectionContext = extractServerConnectionContext(req);
+      const registrationIp = connectionContext.ipInfo.ip ?? null;
 
       try {
         await withTransaction(async (client) => {
@@ -410,6 +457,16 @@ export function createAuthRouterWithLimiters(
             publicUserId = generateCandidatePublicUserId();
           }
 
+          let ownReferralCode = generateCandidateReferralCode();
+          for (let i = 0; i < 5; i += 1) {
+            const refCollision = await client.query(
+              'SELECT 1 FROM public.profiles WHERE UPPER(referral_code) = $1 LIMIT 1',
+              [ownReferralCode]
+            );
+            if (refCollision.rows.length === 0) break;
+            ownReferralCode = generateCandidateReferralCode();
+          }
+
           await client.query(
             `
             INSERT INTO public.profiles (
@@ -421,12 +478,24 @@ export function createAuthRouterWithLimiters(
               totp_enabled,
               account_status,
               kyc_status,
-              preferred_language
+              preferred_language,
+              referral_code,
+              referred_by_user_id,
+              referred_at
             )
-            VALUES ($1, $2, $3, $4, $5, FALSE, 'active', 'not_submitted', $6)
+            VALUES ($1, $2, $3, $4, $5, FALSE, 'active', 'not_submitted', $6, $7, $8, CASE WHEN $8 IS NOT NULL THEN NOW() ELSE NULL END)
             ON CONFLICT (id) DO NOTHING
             `,
-            [authUserId, publicUserId, cleanEmail, cleanName, normalizedPhone, cleanLang]
+            [
+              authUserId,
+              publicUserId,
+              cleanEmail,
+              cleanName,
+              normalizedPhone,
+              cleanLang,
+              ownReferralCode,
+              inviterUserId,
+            ]
           );
 
           await client.query(
@@ -449,6 +518,15 @@ export function createAuthRouterWithLimiters(
             `,
             [authUserId]
           );
+
+          if (inviterUserId) {
+            await processRegistrationReferral(client, {
+              inviterUserId,
+              inviteeUserId: authUserId,
+              referralCodeUsed: normalizedReferralCode,
+              registrationIp,
+            });
+          }
         });
       } catch (dbErr) {
         try {
@@ -966,6 +1044,7 @@ export function createAuthRouterWithLimiters(
             accountStatus: p.account_status,
             kycStatus: p.kyc_status,
             preferredLanguage: p.preferred_language,
+            referralCode: p.referral_code ?? null,
             createdAt: p.created_at,
           },
           role: p.role ?? ('customer' as AppRole),

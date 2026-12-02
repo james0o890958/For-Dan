@@ -14,6 +14,7 @@ export interface RegisterInput {
   phone?: string;
   password: string;
   preferredLanguage: string;
+  referralCode?: string;
 }
 
 export interface SpotTradeInput {
@@ -51,6 +52,9 @@ export interface SendCampaignInput {
   recipientType: NotificationRecipientType;
   recipientUserIds: string[];
   filterSummary: string;
+  kycFilter?: string;
+  statusFilter?: string;
+  individualUserId?: string;
 }
 
 export interface ExchangeServiceHelpers {
@@ -100,9 +104,13 @@ export const exchangeService: ExchangeServiceHelpers = {
       case 'withdrawal_refund':
         return 'Withdrawal Refund';
       case 'spot_buy':
-        return 'Spot Buy';
+        return 'Buy Order';
       case 'spot_sell':
-        return 'Spot Sell';
+        return 'Sell Order';
+      case 'crypto_convert':
+        return 'Crypto Convert';
+      case 'referral_reward':
+        return 'Referral Reward';
       case 'trading_fee':
         return 'Trading Fee';
       case 'adjustment':

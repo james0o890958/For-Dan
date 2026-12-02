@@ -13,6 +13,7 @@ export interface AuthenticatedContext {
   accountStatus: AccountStatus;
   kycStatus: KycStatus;
   preferredLanguage: string;
+  referralCode?: string | null;
   createdAt: string;
   role: AppRole;
   accessToken: string;
@@ -42,6 +43,7 @@ export interface ProfileAuthRow {
   account_status: AccountStatus;
   kyc_status: KycStatus;
   preferred_language: string;
+  referral_code?: string | null;
   created_at: string;
   role: AppRole | null;
 }
@@ -189,6 +191,7 @@ const defaultDeps: AuthMiddlewareDependencies = {
         p.account_status,
         p.kyc_status,
         p.preferred_language,
+        p.referral_code,
         p.created_at::text AS created_at,
         ur.role
       FROM public.profiles p
@@ -433,6 +436,7 @@ export function createRequireAuth(
           accountStatus: row.account_status,
           kycStatus: row.kyc_status,
           preferredLanguage: row.preferred_language,
+          referralCode: row.referral_code ?? null,
           createdAt: row.created_at,
           role: row.role ?? 'customer',
           accessToken,

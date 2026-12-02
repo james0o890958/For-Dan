@@ -234,8 +234,8 @@ export const INITIAL_TRADING_PAIRS: TradingPair[] = [
 ];
 
 /**
- * Market prices remain unavailable (price: 0) until a real market data provider
- * is connected in Phase C. Never fabricate synthetic prices or candle series.
+ * Market prices remain unavailable (price: 0) until live quotes are retrieved
+ * from the market data endpoint. Never fabricate synthetic prices or candle series.
  */
 export const INITIAL_MARKET_PRICES: MarketPrice[] = INITIAL_TRADING_PAIRS.map((p) => ({
   symbol: p.symbol,
@@ -250,9 +250,9 @@ export const INITIAL_MARKET_PRICES: MarketPrice[] = INITIAL_TRADING_PAIRS.map((p
 }));
 
 export const INITIAL_MARKET_SETTINGS: MarketSettings = {
-  providerName: 'Live Feed Not Connected',
+  providerName: 'Kraken Public Market Feed',
   providerStatus: 'unavailable',
-  refreshIntervalSeconds: 5,
+  refreshIntervalSeconds: 15,
   lastSyncedAt: '2026-11-15T00:00:00Z',
 };
 
@@ -328,18 +328,18 @@ export const INITIAL_RECONCILIATION_RUNS: ReconciliationRun[] = [
     observedTotal: 0,
     discrepancy: 0,
     status: 'matched',
-    details: 'Initial Phase A baseline: zero customer liabilities and zero fabricated balances.',
+    details: 'Baseline ledger check: zero discrepancy between customer balances and immutable ledger entries.',
     createdAt: '2026-11-15T00:00:00Z',
   },
   {
     id: 'rec-init-2',
-    scope: 'ledger_vs_custody',
+    scope: 'company_inventory_vs_movements',
     assetSymbol: 'ALL',
     expectedTotal: 0,
     observedTotal: 0,
     discrepancy: 0,
-    status: 'unconfigured',
-    details: 'Custody on-chain vault balance verification activates in Phase D.',
+    status: 'matched',
+    details: 'Baseline inventory check: company inventory reconciles against immutable inventory movements.',
     createdAt: '2026-11-15T00:00:00Z',
   },
 ];

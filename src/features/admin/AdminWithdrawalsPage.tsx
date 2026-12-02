@@ -9,7 +9,6 @@ export const AdminWithdrawalsPage: React.FC = () => {
     withdrawals,
     profiles,
     reviewWithdrawal,
-    dispatchApprovedWithdrawal,
     finalizeWithdrawalRecord,
     refundFailedWithdrawal,
   } = useAppState();
@@ -174,8 +173,12 @@ export const AdminWithdrawalsPage: React.FC = () => {
                         <div className="flex items-center gap-3">
                           <button
                             type="button"
-                            onClick={() => {
-                              const res = reviewWithdrawal(w.id, 'approved', notes[w.id] ?? '');
+                            onClick={async () => {
+                              const res = await reviewWithdrawal(
+                                w.id,
+                                'approved',
+                                notes[w.id] ?? ''
+                              );
                               setFeedback({ ok: res.ok, text: res.message });
                             }}
                             className="flex-1 h-10 rounded-full bg-[#10C478] text-white text-xs font-semibold hover:opacity-95"
@@ -184,8 +187,12 @@ export const AdminWithdrawalsPage: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              const res = reviewWithdrawal(w.id, 'rejected', notes[w.id] ?? '');
+                            onClick={async () => {
+                              const res = await reviewWithdrawal(
+                                w.id,
+                                'rejected',
+                                notes[w.id] ?? ''
+                              );
                               setFeedback({ ok: res.ok, text: res.message });
                             }}
                             className="flex-1 h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95"
@@ -197,23 +204,16 @@ export const AdminWithdrawalsPage: React.FC = () => {
                     )}
 
                     {w.status === 'APPROVED' && (
-                      <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span className="inline-flex items-center px-3 py-2 rounded-full bg-[#E8EAEE] dark:bg-[#242528] text-xs font-semibold text-[#111214] dark:text-[#E5E7EB]">
+                          Approved — Awaiting Manual External Settlement
+                        </span>
                         <button
                           type="button"
                           onClick={async () => {
-                            const res = await dispatchApprovedWithdrawal(w.id);
-                            setFeedback({ ok: res.ok, text: res.message });
-                          }}
-                          className="flex-1 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
-                        >
-                          Dispatch via Custody Provider
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const res = refundFailedWithdrawal(
+                            const res = await refundFailedWithdrawal(
                               w.id,
-                              'Cancelled / refunded before custody broadcast'
+                              'Cancelled / refunded before manual external settlement'
                             );
                             setFeedback({ ok: res.ok, text: res.message });
                           }}
@@ -240,8 +240,8 @@ export const AdminWithdrawalsPage: React.FC = () => {
                     {(w.status === 'FAILED' || w.status === 'PROCESSING') && (
                       <button
                         type="button"
-                        onClick={() => {
-                          const res = refundFailedWithdrawal(w.id, 'Failed broadcast refunded');
+                        onClick={async () => {
+                          const res = await refundFailedWithdrawal(w.id, 'Failed settlement refunded');
                           setFeedback({ ok: res.ok, text: res.message });
                         }}
                         className="w-full h-10 rounded-full bg-[#D97706] text-white text-xs font-semibold"
