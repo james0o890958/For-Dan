@@ -757,7 +757,10 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let active = true;
     (async () => {
       try {
-        const res = await fetch('/api/auth/session', { credentials: 'include' });
+        const res = await fetch('/api/auth/session', {
+          credentials: 'include',
+          cache: 'no-store',
+        });
         if (!res.ok) return;
         const json = await res.json();
         if (active && json?.ok && json?.authenticated && json?.data?.profile) {
@@ -777,7 +780,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const syncMarketTickers = async (isActiveCheck?: () => boolean) => {
     const canUpdate = () => (isActiveCheck ? isActiveCheck() : true);
     try {
-      const res = await fetch('/api/markets/tickers');
+      const res = await fetch('/api/markets/tickers', { cache: 'no-store' });
       const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
         message?: string;
@@ -895,6 +898,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
+        cache: 'no-store',
         body: JSON.stringify({ identifier: identifier.trim(), password }),
       });
       const json = await res.json();
@@ -933,6 +937,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
+        cache: 'no-store',
         body: JSON.stringify({
           fullName: input.fullName.trim(),
           email,
@@ -967,6 +972,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       await fetch('/api/auth/logout', {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
       });
     } catch {
       // Clear local session state regardless of network status
@@ -1008,6 +1014,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const res = await fetch('/api/auth/recover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
         body: JSON.stringify({ identifier: identifier.trim() }),
       });
       const json = await res.json();
@@ -1040,6 +1047,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
+        cache: 'no-store',
         body: JSON.stringify({ currentPassword, newPassword }),
       });
       const json = await res.json();

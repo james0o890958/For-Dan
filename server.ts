@@ -1,10 +1,10 @@
 import 'dotenv/config';
-import express from 'express';
 import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { runPendingMigrations } from './server/migrate';
 import { createApiApp } from './server/app';
+import { mountStaticFrontend } from './server/staticFrontend';
 
 const PORT =
   Number(process.env.DEFAULT_APP_PORT) ||
@@ -26,10 +26,7 @@ async function startServer() {
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    mountStaticFrontend(app, distDir);
   } else {
     const vite = await createViteServer({
       server: {

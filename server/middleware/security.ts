@@ -10,6 +10,92 @@ export function asyncHandler(
   };
 }
 
+export function applyNoStoreHeaders(res: Response): void {
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Surrogate-Control', 'no-store');
+  res.vary('Cookie');
+  res.vary('Authorization');
+  res.removeHeader('ETag');
+}
+
+function hasSetCookieHeader(
+  res: Response,
+  headersArg?: Record<string, unknown> | readonly string[]
+): boolean {
+  if (res.getHeader('set-cookie') !== undefined) {
+    return true;
+  }
+  if (headersArg && !Array.isArray(headersArg) && typeof headersArg === 'object') {
+    for (const key of Object.keys(headersArg)) {
+      if (key.toLowerCase() === 'set-cookie') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function stripCacheHeadersFromWriteHeadArg(headersArg: unknown): void {
+  if (!headersArg || Array.isArray(headersArg) || typeof headersArg !== 'object') return;
+  const record = headersArg as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    const lower = key.toLowerCase();
+    if (
+      lower === 'cache-control' ||
+      lower === 'pragma' ||
+      lower === 'expires' ||
+      lower === 'cdn-cache-control' ||
+      lower === 'surrogate-control' ||
+      lower === 'etag'
+    ) {
+      delete record[key];
+    }
+  }
+}
+
+function wrapWriteHeadWithNoStoreGuard(
+  res: Response,
+  shouldEnforce: (headersArg?: Record<string, unknown> | readonly string[]) => boolean
+): void {
+  const locals = res.locals as { __noStoreWriteHeadWrapped?: boolean };
+  if (locals.__noStoreWriteHeadWrapped) return;
+  locals.__noStoreWriteHeadWrapped = true;
+
+  const originalWriteHead = res.writeHead.bind(res) as (...args: unknown[]) => Response;
+  res.writeHead = ((...args: unknown[]) => {
+    const maybeHeaders =
+      args.length >= 3 && typeof args[1] === 'string'
+        ? (args[2] as Record<string, unknown> | readonly string[] | undefined)
+        : args.length >= 2 && typeof args[1] === 'object'
+          ? (args[1] as Record<string, unknown> | readonly string[] | undefined)
+          : undefined;
+
+    if (shouldEnforce(maybeHeaders)) {
+      stripCacheHeadersFromWriteHeadArg(maybeHeaders);
+      applyNoStoreHeaders(res);
+    }
+    return originalWriteHead(...args);
+  }) as Response['writeHead'];
+}
+
+export function createApiNoStoreMiddleware(): RequestHandler {
+  return (_req: Request, res: Response, next: NextFunction) => {
+    applyNoStoreHeaders(res);
+    wrapWriteHeadWithNoStoreGuard(res, () => true);
+    next();
+  };
+}
+
+export function createSetCookieNoStoreMiddleware(): RequestHandler {
+  return (_req: Request, res: Response, next: NextFunction) => {
+    wrapWriteHeadWithNoStoreGuard(res, (headersArg) => hasSetCookieHeader(res, headersArg));
+    next();
+  };
+}
+
 function parseOrigin(raw?: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();

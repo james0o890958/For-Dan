@@ -10,7 +10,13 @@ import type { Pool } from 'pg';
 import { getEnvConfig } from './config';
 import { testDatabaseConnection } from './db';
 import { requireAuth } from './middleware/auth';
-import { asyncHandler, createCsrfProtectionMiddleware } from './middleware/security';
+import {
+  applyNoStoreHeaders,
+  asyncHandler,
+  createApiNoStoreMiddleware,
+  createCsrfProtectionMiddleware,
+  createSetCookieNoStoreMiddleware,
+} from './middleware/security';
 import adminOpsRoutes, { createAdminOpsRouter } from './routes/adminOps';
 import { createAuthRouter, type AuthRouterOptions } from './routes/auth';
 import depositsRoutes, { createDepositsRouter } from './routes/deposits';
@@ -52,7 +58,10 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
   const isProduction =
     options?.isProduction !== undefined ? options.isProduction : env.isProduction;
 
+  app.set('etag', false);
   app.set('trust proxy', trustedProxyHops);
+  app.use(createSetCookieNoStoreMiddleware());
+  app.use('/api', createApiNoStoreMiddleware());
   app.use(express.json({ limit: '1mb' }));
 
   app.use(
@@ -254,6 +263,7 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
 
   // Centralized API error handler: sanitizes unexpected errors and malformed JSON payloads
   app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    applyNoStoreHeaders(res);
     if (
       err instanceof SyntaxError &&
       typeof err === 'object' &&

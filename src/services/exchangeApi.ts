@@ -112,6 +112,7 @@ async function apiRequest<T>(
       method: options?.method ?? 'GET',
       headers,
       credentials: 'include',
+      cache: 'no-store',
       body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
     const json = (await res.json().catch(() => null)) as {
