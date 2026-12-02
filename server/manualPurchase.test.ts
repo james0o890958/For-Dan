@@ -421,12 +421,12 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
   ];
   const ledgerTxs: LedgerTransaction[] = [];
 
-  // Operations Admin cannot perform financial ledger credit (super_admin / finance_admin only)
-  const opsFulfilBlocked = fulfilManualPurchaseOrderRecord({
+  // Ordinary customer cannot perform financial ledger credit (authorized admin role required)
+  const customerFulfilBlocked = fulfilManualPurchaseOrderRecord({
     order: approved,
-    adminUserId: 'adm-ops',
-    adminLabel: 'Ops Admin',
-    adminRole: 'operations_admin',
+    adminUserId: 'cust-1',
+    adminLabel: 'Customer',
+    adminRole: 'customer',
     customerAccountStatus: 'active',
     existingOrders: [approved],
     balances: startingBalances,
@@ -437,7 +437,7 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
     eventId: 'evt-f0',
     nowIso: '2026-11-26T10:08:00.000Z',
   });
-  assert.equal(opsFulfilBlocked.ok, false);
+  assert.equal(customerFulfilBlocked.ok, false);
 
   // Failed ledger commit keeps order APPROVED & balances unchanged
   const failedCommit = fulfilManualPurchaseOrderRecord({
@@ -765,13 +765,13 @@ test('HTTP routes enforce authentication, ownership isolation, RBAC, duplicate d
     });
     assert.equal(approveRes.status, 200);
 
-    // Compliance admin forbidden from financial wallet credit (403)
-    const compFulfilRes = await apiCall('POST', `/admin/purchase-orders/${createdOrder.id}/fulfil`, {
-      userId: 'adm-comp',
-      role: 'compliance_admin',
+    // Customer forbidden from financial wallet credit (403)
+    const custFulfilRes = await apiCall('POST', `/admin/purchase-orders/${createdOrder.id}/fulfil`, {
+      userId: 'cust-1',
+      role: 'customer',
       body: {},
     });
-    assert.equal(compFulfilRes.status, 403);
+    assert.equal(custFulfilRes.status, 403);
 
     // Finance admin fulfils & credits customer balance once
     const fulfilRes = await apiCall('POST', `/admin/purchase-orders/${createdOrder.id}/fulfil`, {

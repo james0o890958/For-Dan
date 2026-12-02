@@ -1,8 +1,13 @@
-import React, { useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { ChevronDown, ChevronLeft, Eye, EyeOff } from 'lucide-react';
 import { useAppState } from '../../context/AppStateContext';
 import { LanguageModal } from '../../components/ui/CommonPrimitives';
+import {
+  getCurrentFrontendHostMode,
+  getFrontendHostConfig,
+  resolveTrustedRedirectUrl,
+} from '../../utils/hostnameRouting';
 
 const AuthShell: React.FC<{
   bannerTitle: string;
@@ -52,9 +57,11 @@ const AuthShell: React.FC<{
   );
 };
 
-export const LoginPage: React.FC = () => {
+export const LoginPage: React.FC<{ adminHost?: boolean }> = ({ adminHost }) => {
   const { login } = useAppState();
   const navigate = useNavigate();
+  const hostMode = getCurrentFrontendHostMode();
+  const isAdminHost = adminHost ?? hostMode === 'admin';
 
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -62,6 +69,12 @@ export const LoginPage: React.FC = () => {
   const [remember, setRemember] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [redirectingTo, setRedirectingTo] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!redirectingTo) return;
+    window.location.replace(redirectingTo);
+  }, [redirectingTo]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,6 +83,16 @@ export const LoginPage: React.FC = () => {
     const res = await login(identifier, password);
     setSubmitting(false);
     if (!res.ok) {
+      if (res.redirectUrl) {
+        const safeUrl = resolveTrustedRedirectUrl(
+          res.redirectUrl,
+          getFrontendHostConfig().adminOrigin
+        );
+        if (safeUrl) {
+          setRedirectingTo(safeUrl);
+          return;
+        }
+      }
       setError(res.message);
       return;
     }
@@ -83,8 +106,13 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <AuthShell bannerTitle="Sign in">
+    <AuthShell bannerTitle={isAdminHost ? 'Admin Sign In' : 'Sign in'}>
       <form onSubmit={handleSubmit} className="space-y-4">
+        {isAdminHost && (
+          <p className="text-xs text-[#686D76] dark:text-[#9CA0A8] leading-relaxed">
+            Authorized administrators only. Ordinary customer accounts cannot access this portal.
+          </p>
+        )}
         <div>
           <label htmlFor="login-identifier" className="block text-sm font-medium mb-1.5">
             Account email, phone, or User ID
@@ -149,12 +177,24 @@ export const LoginPage: React.FC = () => {
           <span>Remember this device</span>
         </label>
 
-        <Link
-          to="/register"
-          className="w-full h-12 rounded-full border border-[#111214]/40 dark:border-white/80 flex items-center justify-center text-sm font-semibold hover:bg-[#F4F5F7] dark:hover:bg-white/5"
-        >
-          Create New Account
-        </Link>
+        {redirectingTo && (
+          <p role="status" className="text-xs font-medium text-[#004AE2] dark:text-[#60A5FA]">
+            Administrator accounts sign in on the admin domain. Redirecting to{' '}
+            <a href={redirectingTo} className="underline">
+              {redirectingTo}
+            </a>
+            ...
+          </p>
+        )}
+
+        {!isAdminHost && (
+          <Link
+            to="/register"
+            className="w-full h-12 rounded-full border border-[#111214]/40 dark:border-white/80 flex items-center justify-center text-sm font-semibold hover:bg-[#F4F5F7] dark:hover:bg-white/5"
+          >
+            Create New Account
+          </Link>
+        )}
 
         <div className="text-center pt-1">
           <Link to="/forgot-password" className="text-sm font-medium hover:underline">
@@ -170,6 +210,11 @@ export const RegisterPage: React.FC = () => {
   const { register, language } = useAppState();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const hostMode = getCurrentFrontendHostMode();
+
+  if (hostMode === 'admin') {
+    return <Navigate to="/login" replace />;
+  }
 
   const [mode, setMode] = useState<'email' | 'mobile'>('email');
   const [fullName, setFullName] = useState('');

@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useAppState } from '../../context/AppStateContext';
 import { buildGlobalSearchMatches } from '../../utils/overviewModel';
+import { getCurrentFrontendHostMode } from '../../utils/hostnameRouting';
 import {
   AccountStatusLabel,
   KycStatusLabel,
@@ -107,6 +108,7 @@ export const CustomerLayout: React.FC<{
 
   const location = useLocation();
   const navigate = useNavigate();
+  const hostMode = getCurrentFrontendHostMode();
 
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const notifContainerRef = useRef<HTMLDivElement>(null);
@@ -165,7 +167,7 @@ export const CustomerLayout: React.FC<{
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 border-r border-[#E2E4E9] dark:border-[#22242A] bg-white dark:bg-[#111215]">
         <div className="h-16 px-5 border-b border-[#E2E4E9] dark:border-[#22242A] flex items-center justify-between gap-2">
-          <Link to="/overview" className="flex items-center gap-2.5 min-w-0">
+          <Link to="/overview" aria-label="Overview" className="flex items-center gap-2.5 min-w-0">
             <span
               aria-hidden="true"
               className="w-8 h-8 rounded-lg bg-[#004AE2] text-white flex items-center justify-center shrink-0"
@@ -175,14 +177,7 @@ export const CustomerLayout: React.FC<{
                 <path d="M16 8h3v3" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
             </span>
-            <span className="min-w-0">
-              <span className="block text-sm font-semibold tracking-tight text-[#111214] dark:text-[#F4F5F7] truncate">
-                Cryptocurrency Exchange
-              </span>
-              <span className="block text-[11px] text-[#686D76] dark:text-[#7E828A] truncate">
-                Digital Asset Platform
-              </span>
-            </span>
+            <span className="min-w-0" aria-hidden="true" />
           </Link>
         </div>
 
@@ -209,7 +204,7 @@ export const CustomerLayout: React.FC<{
             );
           })}
 
-          {currentProfile && isAdmin && (
+          {currentProfile && isAdmin && hostMode !== 'main' && (
             <div className="pt-4 mt-4 border-t border-[#E2E4E9] dark:border-[#22242A]">
               <p className="px-3 mb-1.5 text-[11px] font-medium uppercase tracking-wider text-[#686D76] dark:text-[#7E828A]">
                 Administration
@@ -271,12 +266,7 @@ export const CustomerLayout: React.FC<{
           />
           <aside className="relative z-10 w-72 max-w-[85vw] bg-white dark:bg-[#111215] h-full flex flex-col border-r border-[#E2E4E9] dark:border-[#22242A]">
             <div className="flex items-center justify-between px-4 h-14 border-b border-[#E2E4E9] dark:border-[#22242A]">
-              <div>
-                <p className="text-sm font-semibold">Cryptocurrency Exchange</p>
-                <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                  Digital Asset Platform
-                </p>
-              </div>
+              <div aria-hidden="true" />
               <button
                 type="button"
                 onClick={() => setDrawerOpen(false)}
@@ -358,7 +348,7 @@ export const CustomerLayout: React.FC<{
                 </button>
               </div>
 
-              {currentProfile && isAdmin && (
+              {currentProfile && isAdmin && hostMode !== 'main' && (
                 <div className="pt-3 mt-3 border-t border-[#E2E4E9] dark:border-[#22242A]">
                   <Link
                     to="/admin"
@@ -707,7 +697,7 @@ export const CustomerLayout: React.FC<{
                       </span>
                     </button>
 
-                    {currentProfile && isAdmin && (
+                    {currentProfile && isAdmin && hostMode !== 'main' && (
                       <Link
                         to="/admin"
                         onClick={() => setProfileOpen(false)}

@@ -6,7 +6,7 @@ import { exchangeService } from '../../services/platformService';
 import type { AppRole } from '../../types/domain';
 
 export const AdminRolesPage: React.FC = () => {
-  const { profiles, userRoles, currentRole, updateAdminRole } = useAppState();
+  const { profiles, userRoles, isAdmin, updateAdminRole } = useAppState();
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const adminRows = useMemo(() => {
@@ -24,7 +24,7 @@ export const AdminRolesPage: React.FC = () => {
       <div className="space-y-4">
         <div className="rounded-xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-4 text-xs text-[#686D76] dark:text-[#7E828A]">
           Supported roles: <strong>Super Admin</strong>, <strong>Operations Admin</strong>,{' '}
-          <strong>Finance Admin</strong>, and <strong>Compliance Admin</strong>. Role assignments are restricted to Super Admins.
+          <strong>Finance Admin</strong>, and <strong>Compliance Admin</strong>. All authorized admin roles hold full administrative permissions.
         </div>
 
         {msg && (
@@ -60,7 +60,7 @@ export const AdminRolesPage: React.FC = () => {
                     <td className="py-3 px-4 text-right">
                       <select
                         aria-label={`Assign role for ${row.profile?.fullName}`}
-                        disabled={currentRole !== 'super_admin'}
+                        disabled={!isAdmin}
                         value={row.role}
                         onChange={async (e) => {
                           const res = await updateAdminRole(row.userId, e.target.value as AppRole);

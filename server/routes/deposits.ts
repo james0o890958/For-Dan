@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
-import { requireAuth, requireRole } from '../middleware/auth';
+import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import type {
   AccountStatus,
@@ -663,7 +663,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
   router.get(
     '/admin/customers',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const data = await runInTx(async (client) => {
         const [profilesRes, rolesRes] = await Promise.all([
@@ -697,7 +697,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
   router.get(
     '/admin/ledger',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const data = await runInTx(async (client) => {
         const [balRes, txRes, entryRes, auditRes] = await Promise.all([
@@ -746,7 +746,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
   router.get(
     '/admin/deposits',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const rows = await runInTx(async (client) => {
         const result = await client.query(
@@ -762,7 +762,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
   router.get(
     '/admin/deposits/addresses',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const rows = await runInTx(async (client) => {
         const result = await client.query(
@@ -782,7 +782,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
   router.post(
     '/admin/deposits/addresses',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const { userId, assetSymbol, networkCode, address, memoOrTag } = req.body ?? {};
@@ -939,7 +939,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
   router.post(
     '/admin/deposits/:id/confirm-finality',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const depositId = req.params.id;
@@ -1034,7 +1034,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
   router.post(
     '/admin/deposits/:id/review',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const depositId = req.params.id;
@@ -1049,15 +1049,6 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           ok: false,
           code: 'VALIDATION_ERROR',
           message: 'decision must be approved or rejected.',
-        });
-        return;
-      }
-
-      if (decision === 'approved' && actor.role !== 'super_admin' && actor.role !== 'finance_admin') {
-        res.status(403).json({
-          ok: false,
-          code: 'FORBIDDEN',
-          message: 'Only Super Admin or Finance Admin can approve and credit deposits to internal wallet ledger.',
         });
         return;
       }

@@ -9,6 +9,7 @@ import express, {
 import type { Pool } from 'pg';
 import { getEnvConfig } from './config';
 import { testDatabaseConnection } from './db';
+import { getHostDomainConfigFromEnv, resolveRequestHostContext } from './hostname';
 import { requireAuth } from './middleware/auth';
 import {
   applyNoStoreHeaders,
@@ -23,7 +24,7 @@ import depositsRoutes, { createDepositsRouter } from './routes/deposits';
 import marketsRoutes from './routes/markets';
 import purchaseOrdersRoutes, { createPurchaseOrdersRouter } from './routes/purchaseOrders';
 import referralsRoutes, { createReferralsRouter } from './routes/referrals';
-import securityRoutes from './routes/security';
+import securityRoutes, { createSecurityRouter } from './routes/security';
 import tradingRoutes, { createTradingRouter } from './routes/trading';
 import withdrawalsRoutes, { createWithdrawalsRouter } from './routes/withdrawals';
 import { getMarketHealthSummary } from './services/marketFeed';
@@ -34,6 +35,10 @@ export interface CreateApiAppOptions {
   trustedProxyHops?: number | false;
   appUrl?: string | null;
   isProduction?: boolean;
+  mainDomain?: string;
+  adminDomain?: string;
+  mainOrigin?: string;
+  adminOrigin?: string;
   authRouter?: Router;
   authRouterOptions?: AuthRouterOptions;
   authMiddleware?: RequestHandler;
@@ -57,9 +62,19 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
   const appUrl = options?.appUrl !== undefined ? options.appUrl : env.appUrl;
   const isProduction =
     options?.isProduction !== undefined ? options.isProduction : env.isProduction;
+  const hostDomainConfig = getHostDomainConfigFromEnv({
+    mainDomain: options?.mainDomain,
+    adminDomain: options?.adminDomain,
+    mainOrigin: options?.mainOrigin,
+    adminOrigin: options?.adminOrigin,
+  });
 
   app.set('etag', false);
   app.set('trust proxy', trustedProxyHops);
+  app.use((req, _res, next) => {
+    req.hostContext = resolveRequestHostContext(req, hostDomainConfig, trustedProxyHops);
+    next();
+  });
   app.use(createSetCookieNoStoreMiddleware());
   app.use('/api', createApiNoStoreMiddleware());
   app.use(express.json({ limit: '1mb' }));
@@ -67,9 +82,33 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
   app.use(
     '/api',
     createCsrfProtectionMiddleware({
-      getConfig: () => ({ trustedProxyHops, appUrl, isProduction }),
+      getConfig: () => ({
+        trustedProxyHops,
+        appUrl,
+        isProduction,
+        mainDomain: hostDomainConfig.mainDomain,
+        adminDomain: hostDomainConfig.adminDomain,
+        mainOrigin: hostDomainConfig.mainOrigin,
+        adminOrigin: hostDomainConfig.adminOrigin,
+      }),
     })
   );
+
+  // Enforce strict hostname separation for all administrative API routes
+  app.use('/api/admin', (req, res, next) => {
+    const hostContext =
+      req.hostContext ?? resolveRequestHostContext(req, hostDomainConfig, trustedProxyHops);
+    if (hostContext.mode === 'main') {
+      res.status(403).json({
+        ok: false,
+        code: 'ADMIN_HOST_REQUIRED',
+        message: 'Administrative APIs are not accessible on the main customer domain.',
+        redirectUrl: `${hostContext.adminOrigin}/login`,
+      });
+      return;
+    }
+    next();
+  });
 
   app.get(
     '/api/health',
@@ -106,7 +145,10 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
 
   app.use('/api/auth', options?.authRouter ?? createAuthRouter(options?.authRouterOptions));
   app.use('/api/markets', marketsRoutes);
-  app.use('/api/admin/security', securityRoutes);
+  const mountedSecurity = options?.authMiddleware
+    ? createSecurityRouter({ authMiddleware: options.authMiddleware })
+    : securityRoutes;
+  app.use('/api/admin/security', mountedSecurity);
 
   const mountedPurchaseOrders =
     options?.purchaseOrdersRouter ??

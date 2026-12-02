@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
-import { requireAuth, requireRole, type AuthenticatedContext } from '../middleware/auth';
+import { requireAdmin, requireAuth, type AuthenticatedContext } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import type {
   AccountStatus,
@@ -1174,7 +1174,7 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
   router.get(
     '/admin/purchase-orders/receiving-addresses',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const addresses = await store.listReceivingAddresses(false);
       res.json({ ok: true, data: addresses });
@@ -1185,7 +1185,7 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
   router.post(
     '/admin/purchase-orders/receiving-addresses',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const { id, assetSymbol, networkCode, address, memoOrTag, label, isActive } = req.body ?? {};
@@ -1243,7 +1243,7 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
   router.patch(
     '/admin/purchase-orders/receiving-addresses/:id/status',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const existingAddresses = await store.listReceivingAddresses(false);
@@ -1286,7 +1286,7 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
   router.get(
     '/admin/purchase-orders',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
       const networkFilter = typeof req.query.network === 'string' ? req.query.network.trim() : '';
@@ -1304,7 +1304,7 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
   router.post(
     '/admin/purchase-orders/:id/review',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const existing = await store.getOrderById(req.params.id);
@@ -1420,7 +1420,7 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
   router.post(
     '/admin/purchase-orders/:id/fulfil',
     auth,
-    requireRole('super_admin', 'finance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const existing = await store.getOrderById(req.params.id);

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
-import { requireAuth, requireRole } from '../middleware/auth';
+import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import {
   getAssetUsdtLivePrice,
@@ -654,7 +654,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
   router.get(
     '/admin/withdrawals',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const rows = await runInTx(async (client) => {
         const wdRes = await client.query(
@@ -672,7 +672,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
   router.post(
     '/admin/withdrawals/:id/review',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const wdId = req.params.id;
@@ -696,15 +696,6 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           ok: false,
           code: 'VALIDATION_ERROR',
           message: 'decision must be approved or rejected.',
-        });
-        return;
-      }
-
-      if (normalizedDecision === 'approved' && actor.role !== 'super_admin' && actor.role !== 'finance_admin') {
-        res.status(403).json({
-          ok: false,
-          code: 'FORBIDDEN',
-          message: 'Only Super Admin or Finance Admin can approve withdrawal payouts.',
         });
         return;
       }
@@ -943,7 +934,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
   router.post(
     '/admin/withdrawals/:id/refund',
     auth,
-    requireRole('super_admin', 'finance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const wdId = req.params.id;

@@ -34,6 +34,8 @@ export const MANUAL_PURCHASE_ADMIN_REVIEW_ROLES: ReadonlySet<AppRole> = new Set(
 export const MANUAL_PURCHASE_ADMIN_FULFIL_ROLES: ReadonlySet<AppRole> = new Set([
   'super_admin',
   'finance_admin',
+  'operations_admin',
+  'compliance_admin',
 ]);
 
 export const ALLOWED_MANUAL_PURCHASE_TRANSITIONS: Record<
@@ -715,7 +717,7 @@ export function fulfilManualPurchaseOrderRecord(params: {
   if (!MANUAL_PURCHASE_ADMIN_FULFIL_ROLES.has(params.adminRole)) {
     return {
       ok: false,
-      error: 'Finance Admin or Super Admin authorization is required to fulfil orders and credit balances.',
+      error: 'Authorized administrator privileges are required to fulfil orders and credit balances.',
     };
   }
 

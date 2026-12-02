@@ -507,20 +507,11 @@ test(
         });
         assert.equal(approvedRes.status, 200);
 
-        // RBAC enforcement: operations_admin and compliance_admin get 403 on fulfilment
+        // RBAC enforcement: customer receives 403 on fulfilment while all admin roles share equal permissions
         assert.equal(
           (
             await api('POST', `/admin/purchase-orders/${otherOrder.id}/fulfil`, {
-              userId: TEST_FIXTURE_IDS.operationsAdmin,
-              body: {},
-            })
-          ).status,
-          403
-        );
-        assert.equal(
-          (
-            await api('POST', `/admin/purchase-orders/${otherOrder.id}/fulfil`, {
-              userId: TEST_FIXTURE_IDS.complianceAdmin,
+              userId: TEST_FIXTURE_IDS.customerApproved,
               body: {},
             })
           ).status,

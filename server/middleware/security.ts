@@ -1,5 +1,6 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { getEnvConfig } from '../config';
+import { getHostDomainConfigFromEnv, resolveRequestHostContext } from '../hostname';
 import { parseCookies } from './auth';
 
 export function asyncHandler(
@@ -114,6 +115,10 @@ export interface CsrfMiddlewareOptions {
     trustedProxyHops: number | false;
     appUrl: string | null;
     isProduction?: boolean;
+    mainDomain?: string;
+    adminDomain?: string;
+    mainOrigin?: string;
+    adminOrigin?: string;
   };
 }
 
@@ -172,9 +177,22 @@ export function createCsrfProtectionMiddleware(options?: CsrfMiddlewareOptions):
     const isProduction =
       config.isProduction ?? process.env.NODE_ENV?.trim().toLowerCase() === 'production';
     const configuredOrigin = parseOrigin(config.appUrl);
+    const domainConfig = getHostDomainConfigFromEnv(
+      'mainDomain' in config || 'adminDomain' in config || 'mainOrigin' in config || 'adminOrigin' in config
+        ? {
+            mainDomain: config.mainDomain,
+            adminDomain: config.adminDomain,
+            mainOrigin: config.mainOrigin,
+            adminOrigin: config.adminOrigin,
+          }
+        : undefined
+    );
+    const hostContext =
+      req.hostContext ?? resolveRequestHostContext(req, domainConfig, config.trustedProxyHops);
+    const isCanonicalSplitHost = hostContext.mode === 'main' || hostContext.mode === 'admin';
 
     // L-4: Never trust localhost or fall back to Host-header-only origins in production without APP_URL
-    if (isProduction && !configuredOrigin) {
+    if (isProduction && !configuredOrigin && !isCanonicalSplitHost) {
       res.status(503).json({
         ok: false,
         code: 'APP_URL_NOT_CONFIGURED',
@@ -184,18 +202,29 @@ export function createCsrfProtectionMiddleware(options?: CsrfMiddlewareOptions):
     }
 
     const allowedOrigins = new Set<string>();
-    const trustProxy = config.trustedProxyHops !== false && config.trustedProxyHops > 0;
-    const forwardedHost = trustProxy
-      ? req.header('x-forwarded-host')?.split(',')[0]?.trim()
-      : undefined;
-    const host = forwardedHost || req.header('host')?.trim();
-    if (host) {
-      const requestOrigin = parseOrigin(`${req.protocol}://${host}`);
-      if (requestOrigin) allowedOrigins.add(requestOrigin);
-    }
-
-    if (configuredOrigin) {
-      allowedOrigins.add(configuredOrigin);
+    if (hostContext.mode === 'admin') {
+      allowedOrigins.add(hostContext.adminOrigin.toLowerCase());
+      if (!isProduction && hostContext.hostWithPort) {
+        const devOrigin = parseOrigin(`${hostContext.protocol}://${hostContext.hostWithPort}`);
+        if (devOrigin) allowedOrigins.add(devOrigin);
+      }
+    } else if (hostContext.mode === 'main') {
+      if (hostContext.canonicalOrigin) {
+        allowedOrigins.add(hostContext.canonicalOrigin.toLowerCase());
+      }
+      allowedOrigins.add(hostContext.mainOrigin.toLowerCase());
+      if (!isProduction && hostContext.hostWithPort) {
+        const devOrigin = parseOrigin(`${hostContext.protocol}://${hostContext.hostWithPort}`);
+        if (devOrigin) allowedOrigins.add(devOrigin);
+      }
+    } else {
+      if (hostContext.hostWithPort) {
+        const requestOrigin = parseOrigin(`${hostContext.protocol}://${hostContext.hostWithPort}`);
+        if (requestOrigin) allowedOrigins.add(requestOrigin);
+      }
+      if (configuredOrigin) {
+        allowedOrigins.add(configuredOrigin);
+      }
     }
 
     const originHeader = req.header('origin');

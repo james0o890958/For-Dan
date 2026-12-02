@@ -4,6 +4,7 @@ import { ArrowRight, Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { useAppState } from '../../context/AppStateContext';
 import { ChangeBadge, CoinAvatar, MarketFeedLabel } from '../../components/ui/CommonPrimitives';
 import { formatCryptoPrice } from '../../utils/tradingMath';
+import { getCurrentFrontendHostMode } from '../../utils/hostnameRouting';
 
 export const LandingPage: React.FC = () => {
   const {
@@ -17,6 +18,8 @@ export const LandingPage: React.FC = () => {
   } = useAppState();
 
   const assetMap = new Map(assets.map((a) => [a.symbol, a]));
+  const hostMode = getCurrentFrontendHostMode();
+  const showAdminCta = Boolean(currentProfile && isAdmin && hostMode !== 'main');
 
   return (
     <div className="min-h-screen bg-[#F4F5F7] dark:bg-[#0B0C0E] text-[#111214] dark:text-[#F4F5F7]">
@@ -52,10 +55,10 @@ export const LandingPage: React.FC = () => {
               {theme === 'dark' ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
             </button>
             <Link
-              to={currentProfile ? (isAdmin ? '/admin' : '/overview') : '/login'}
+              to={currentProfile ? (showAdminCta ? '/admin' : '/overview') : '/login'}
               className="px-4 py-2 rounded-full bg-[#004AE2] text-white text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 hover:bg-[#003ec0]"
             >
-              {currentProfile ? (isAdmin ? 'Admin Console' : 'Overview') : 'Sign in'}
+              {currentProfile ? (showAdminCta ? 'Admin Console' : 'Overview') : 'Sign in'}
             </Link>
           </div>
         </div>

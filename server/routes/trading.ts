@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
-import { requireAuth, requireRole } from '../middleware/auth';
+import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import {
   getAssetUsdtLivePrice,
@@ -249,7 +249,7 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
   router.get(
     '/admin/inventory',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const data = await runInTx(async (client) => {
         const [invRes, movRes] = await Promise.all([
@@ -290,7 +290,7 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
   router.get(
     '/admin/trading/summary',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const data = await runInTx(async (client) => {
         const [ordersRes, tradesRes, convRes] = await Promise.all([

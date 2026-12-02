@@ -896,7 +896,7 @@ export const AdminTradesPage: React.FC = () => {
                       title={
                         canFulfilRole
                           ? 'Atomically credit customer internal wallet ledger'
-                          : 'Requires super_admin or finance_admin role'
+                          : 'Requires authorized administrator role'
                       }
                       onClick={async () => {
                         const res = await fulfilManualPurchaseOrder({
@@ -919,7 +919,7 @@ export const AdminTradesPage: React.FC = () => {
 
             {selectedPurchaseOrder.status === 'APPROVED' && !canFulfilRole && (
               <p className="text-xs text-[#D97706]">
-                Wallet ledger credit permission is restricted to Super Admin or Finance Admin roles.
+                Wallet ledger credit permission requires an authorized administrator role.
               </p>
             )}
 

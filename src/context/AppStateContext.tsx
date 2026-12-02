@@ -98,10 +98,13 @@ import {
   toggleWatchlistSymbol,
   WATCHLIST_STORAGE_KEY,
 } from '../utils/overviewModel';
+import { getFrontendHostConfig, resolveTrustedRedirectUrl } from '../utils/hostnameRouting';
 
 export interface ActionResult {
   ok: boolean;
   message: string;
+  code?: string;
+  redirectUrl?: string;
 }
 
 interface AppStateContextValue {
@@ -763,6 +766,20 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
         if (!res.ok) return;
         const json = await res.json();
+        if (
+          active &&
+          json?.code === 'ADMIN_HOST_REDIRECT' &&
+          typeof json?.redirectUrl === 'string'
+        ) {
+          const safeUrl = resolveTrustedRedirectUrl(
+            json.redirectUrl,
+            getFrontendHostConfig().adminOrigin
+          );
+          if (safeUrl && typeof window !== 'undefined') {
+            window.location.replace(safeUrl);
+            return;
+          }
+        }
         if (active && json?.ok && json?.authenticated && json?.data?.profile) {
           hydrateAuthenticatedSnapshot(json.data);
         }
@@ -903,8 +920,14 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
       const json = await res.json();
       if (!res.ok || !json?.ok || !json?.data?.profile) {
+        const safeRedirect =
+          typeof json?.redirectUrl === 'string'
+            ? resolveTrustedRedirectUrl(json.redirectUrl, getFrontendHostConfig().adminOrigin)
+            : null;
         return {
           ok: false,
+          code: typeof json?.code === 'string' ? json.code : undefined,
+          redirectUrl: safeRedirect ?? undefined,
           message: json?.message || 'Unable to sign in with the provided credentials.',
         };
       }
@@ -3155,8 +3178,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const updateAdminRole = async (userId: string, nextRole: AppRole): Promise<ActionResult> => {
-    if (currentRole !== 'super_admin') {
-      return { ok: false, message: 'Only a Super Admin can modify administrator roles.' };
+    if (!isAdmin) {
+      return { ok: false, message: 'Authorized administrator privileges are required to modify roles.' };
     }
 
     if (backendMode) {

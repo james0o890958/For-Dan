@@ -3,10 +3,12 @@ import { Router, type Request, type RequestHandler } from 'express';
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { getEnvConfig } from '../config';
 import { dbQuery, withTransaction } from '../db';
+import { getHostDomainConfigFromEnv, resolveRequestHostContext } from '../hostname';
 import {
   clearAuthCookies,
   createRequireAuth,
   extractAccessToken,
+  isAdminRole,
   requireAuth,
   requireBackendReady,
   resolveSessionWithActiveCheck,
@@ -359,6 +361,17 @@ export function createAuthRouterWithLimiters(
     registerLimiter.middleware,
     ensureBackendReady,
     asyncHandler(async (req, res) => {
+      const hostContext =
+        req.hostContext ?? resolveRequestHostContext(req, getHostDomainConfigFromEnv());
+      if (hostContext.mode === 'admin') {
+        res.status(403).json({
+          ok: false,
+          code: 'REGISTRATION_DISABLED_ON_ADMIN_HOST',
+          message: 'Account registration is disabled on the administration domain.',
+        });
+        return;
+      }
+
       const { fullName, email, phone, password, preferredLanguage, referralCode } = req.body ?? {};
       const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
       const cleanName = typeof fullName === 'string' ? fullName.trim() : '';
@@ -800,6 +813,46 @@ export function createAuthRouterWithLimiters(
         return;
       }
 
+      const hostContext =
+        req.hostContext ?? resolveRequestHostContext(req, getHostDomainConfigFromEnv());
+
+      if (hostContext.mode === 'admin' && !isAdminRole(snapshot.role)) {
+        clearAuthCookies(req, res);
+        try {
+          await signOutFn(signIn.data.session.access_token, 'local');
+        } catch {
+          // Best-effort cleanup of disallowed customer session on admin host
+        }
+        await recordSecurityEvent({
+          req,
+          eventType: 'login_failure',
+          userId: signIn.data.user.id,
+          identifierAttempted: resolvedEmail,
+        });
+        res.status(403).json({
+          ok: false,
+          code: 'ADMIN_ACCESS_REQUIRED',
+          message: 'Customer accounts cannot sign in on the administration portal.',
+        });
+        return;
+      }
+
+      if (hostContext.mode === 'main' && isAdminRole(snapshot.role)) {
+        clearAuthCookies(req, res);
+        try {
+          await signOutFn(signIn.data.session.access_token, 'local');
+        } catch {
+          // Best-effort cleanup; never issue customer-domain cookies for administrators
+        }
+        res.status(403).json({
+          ok: false,
+          code: 'ADMIN_HOST_REDIRECT',
+          message: 'Administrator accounts must sign in on the admin domain.',
+          redirectUrl: `${hostContext.adminOrigin}/login`,
+        });
+        return;
+      }
+
       await recordSecurityEvent({
         req,
         eventType: 'login_success',
@@ -897,10 +950,18 @@ export function createAuthRouterWithLimiters(
       if (emailToRecover) {
         const supabaseAuth = getSupabaseAuthClient()!;
         const { appUrl } = getEnvConfig();
-        const cleanAppUrl = appUrl?.replace(/\/+$/, '');
+        const hostContext =
+          req.hostContext ?? resolveRequestHostContext(req, getHostDomainConfigFromEnv());
+        const cleanRedirectBase = (
+          hostContext.mode === 'admin'
+            ? hostContext.adminOrigin
+            : hostContext.mode === 'main'
+              ? hostContext.mainOrigin
+              : appUrl
+        )?.replace(/\/+$/, '');
         await supabaseAuth.auth.resetPasswordForEmail(
           emailToRecover,
-          cleanAppUrl ? { redirectTo: `${cleanAppUrl}/login` } : undefined
+          cleanRedirectBase ? { redirectTo: `${cleanRedirectBase}/login` } : undefined
         );
       }
 
@@ -1026,6 +1087,19 @@ export function createAuthRouterWithLimiters(
           ok: true,
           authenticated: false,
           backendConfigured: false,
+          data: null,
+        });
+        return;
+      }
+
+      if (resolution.status === 'host_mismatch') {
+        res.json({
+          ok: true,
+          authenticated: false,
+          backendConfigured: true,
+          code: resolution.code,
+          message: resolution.message,
+          ...(resolution.redirectUrl ? { redirectUrl: resolution.redirectUrl } : {}),
           data: null,
         });
         return;

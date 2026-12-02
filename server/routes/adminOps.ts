@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
-import { requireAuth, requireRole } from '../middleware/auth';
+import { isAdminRole, requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import { normalizePhoneNumber } from '../services/phone';
 import {
@@ -577,7 +577,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.get(
     '/admin/bootstrap',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (_req, res) => {
       const data = await runInTx(async (client) => {
         const [msRes, kycRes, reconRes, campRes] = await Promise.all([
@@ -627,7 +627,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.post(
     '/admin/adjustments',
     auth,
-    requireRole('super_admin', 'finance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const { userId, assetSymbol, direction, amount, reasonCode, note } = req.body ?? {};
@@ -837,7 +837,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.post(
     '/admin/inventory/adjust',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const { assetSymbol, direction, amount, note, tradingEnabled, minThreshold } = req.body ?? {};
@@ -997,7 +997,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.patch(
     '/admin/assets/:id',
     auth,
-    requireRole('super_admin', 'operations_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const assetId = req.params.id;
@@ -1056,7 +1056,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.patch(
     '/admin/pairs/:id',
     auth,
-    requireRole('super_admin', 'operations_admin', 'finance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const pairId = req.params.id;
@@ -1156,7 +1156,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.patch(
     '/admin/networks/:id',
     auth,
-    requireRole('super_admin', 'operations_admin', 'finance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const netId = req.params.id;
@@ -1244,7 +1244,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.patch(
     '/admin/market-settings',
     auth,
-    requireRole('super_admin', 'operations_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const { providerName, providerStatus, refreshIntervalSeconds } = req.body ?? {};
@@ -1303,7 +1303,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.patch(
     '/admin/customers/:id/status',
     auth,
-    requireRole('super_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const targetId = req.params.id;
@@ -1421,7 +1421,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.post(
     '/admin/kyc/:id/review',
     auth,
-    requireRole('super_admin', 'compliance_admin', 'operations_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const kycId = req.params.id;
@@ -1528,7 +1528,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.post(
     '/admin/notifications',
     auth,
-    requireRole('super_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const { title, message, category, recipientType, kycFilter, statusFilter, individualUserId } = req.body ?? {};
@@ -1624,7 +1624,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.patch(
     '/admin/roles/:userId',
     auth,
-    requireRole('super_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const targetUserId = req.params.userId;
@@ -1639,11 +1639,11 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Valid role is required.' });
         return;
       }
-      if (targetUserId === actor.userId && role !== 'super_admin') {
+      if (targetUserId === actor.userId && !isAdminRole(role as AppRole)) {
         res.status(400).json({
           ok: false,
           code: 'SELF_DEMOTION_FORBIDDEN',
-          message: 'Super Admin cannot remove their own super_admin privileges.',
+          message: 'Administrators cannot demote their own account to customer.',
         });
         return;
       }
@@ -1705,7 +1705,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
   router.post(
     '/admin/reconcile',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const runs = await runInTx(async (client) => {

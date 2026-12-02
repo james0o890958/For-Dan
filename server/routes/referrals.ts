@@ -3,7 +3,7 @@ import { Router, type Request, type RequestHandler } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { getEnvConfig } from '../config';
 import { withTransaction } from '../db';
-import { requireAuth, requireRole } from '../middleware/auth';
+import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import {
   addScaled,
@@ -518,7 +518,7 @@ export function createReferralsRouter(options?: ReferralsRouterOptions): Router 
   router.get(
     '/admin/referrals',
     auth,
-    requireRole('super_admin', 'finance_admin', 'operations_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
       const statusFilter =
@@ -606,7 +606,7 @@ export function createReferralsRouter(options?: ReferralsRouterOptions): Router 
   router.patch(
     '/admin/referrals/settings',
     auth,
-    requireRole('super_admin', 'operations_admin', 'finance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const { isEnabled, rewardAsset, rewardAmount } = req.body ?? {};
@@ -681,7 +681,7 @@ export function createReferralsRouter(options?: ReferralsRouterOptions): Router 
   router.post(
     '/admin/referrals/:id/decision',
     auth,
-    requireRole('super_admin', 'finance_admin', 'compliance_admin'),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
       const referralId = req.params.id;

@@ -1,7 +1,22 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { dbQuery, getDbPool } from '../db';
+import { getHostDomainConfigFromEnv, resolveRequestHostContext } from '../hostname';
 import { getSupabaseAdminClient, getSupabaseAuthClient } from '../supabase';
 import type { AccountStatus, AppRole, KycStatus } from '../../src/types/domain';
+
+export const ADMIN_ROLES: readonly AppRole[] = [
+  'super_admin',
+  'finance_admin',
+  'operations_admin',
+  'compliance_admin',
+];
+
+const ADMIN_ROLE_SET = new Set<AppRole>(ADMIN_ROLES);
+
+export function isAdminRole(role?: string | null): role is Exclude<AppRole, 'customer'> {
+  if (!role) return false;
+  return ADMIN_ROLE_SET.has(role as AppRole);
+}
 
 export interface AuthenticatedContext {
   userId: string;
@@ -233,6 +248,12 @@ export type ActiveSessionResolution =
       accountStatus: Exclude<AccountStatus, 'active'>;
     }
   | {
+      status: 'host_mismatch';
+      code: 'ADMIN_ACCESS_REQUIRED' | 'ADMIN_HOST_REDIRECT';
+      message: string;
+      redirectUrl?: string;
+    }
+  | {
       status: 'lookup_error';
       error: unknown;
     };
@@ -358,6 +379,29 @@ export async function resolveSessionWithActiveCheck(
     return { status: 'inactive_account', accountStatus: row.account_status };
   }
 
+  const resolvedRole: AppRole = row.role ?? 'customer';
+  const hostContext =
+    req.hostContext ?? resolveRequestHostContext(req, getHostDomainConfigFromEnv());
+
+  if (hostContext.mode === 'admin' && !isAdminRole(resolvedRole)) {
+    clearAuthCookies(req, res);
+    return {
+      status: 'host_mismatch',
+      code: 'ADMIN_ACCESS_REQUIRED',
+      message: 'Customer accounts cannot access sessions on the administration domain.',
+    };
+  }
+
+  if (hostContext.mode === 'main' && isAdminRole(resolvedRole)) {
+    clearAuthCookies(req, res);
+    return {
+      status: 'host_mismatch',
+      code: 'ADMIN_HOST_REDIRECT',
+      message: 'Administrator accounts must sign in on the admin domain.',
+      redirectUrl: `${hostContext.adminOrigin}/login`,
+    };
+  }
+
   if (pendingRefreshedSession) {
     setAuthCookies(req, res, pendingRefreshedSession);
   }
@@ -416,6 +460,14 @@ export function createRequireAuth(
               : 'This account is suspended. Contact platform administration.',
         });
         return;
+      case 'host_mismatch':
+        res.status(403).json({
+          ok: false,
+          code: resolution.code,
+          message: resolution.message,
+          ...(resolution.redirectUrl ? { redirectUrl: resolution.redirectUrl } : {}),
+        });
+        return;
       case 'lookup_error':
         console.error('Authentication profile lookup failed:', resolution.error);
         res.status(500).json({
@@ -452,6 +504,26 @@ export function createRequireAuth(
 }
 
 export const requireAuth = createRequireAuth();
+
+export const requireAdmin: RequestHandler = (req: Request, res: Response, next: NextFunction) => {
+  if (!req.auth) {
+    res.status(401).json({
+      ok: false,
+      code: 'UNAUTHORIZED',
+      message: 'Authentication required.',
+    });
+    return;
+  }
+  if (!isAdminRole(req.auth.role)) {
+    res.status(403).json({
+      ok: false,
+      code: 'FORBIDDEN',
+      message: 'Insufficient administrative privileges for this operation.',
+    });
+    return;
+  }
+  next();
+};
 
 export function requireRole(...allowedRoles: AppRole[]) {
   const allowed = new Set<AppRole>(allowedRoles);
