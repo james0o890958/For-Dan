@@ -434,9 +434,42 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
+  const pendingSubmissionUserIds = useMemo(
+    () => new Set(kycSubmissions.filter((k) => k.status === 'pending').map((k) => k.userId)),
+    [kycSubmissions]
+  );
+  const approvedSubmissionUserIds = useMemo(
+    () => new Set(kycSubmissions.filter((k) => k.status === 'approved').map((k) => k.userId)),
+    [kycSubmissions]
+  );
+  const rejectedSubmissionUserIds = useMemo(
+    () => new Set(kycSubmissions.filter((k) => k.status === 'rejected').map((k) => k.userId)),
+    [kycSubmissions]
+  );
+
+  const enhancedProfiles = useMemo(() => {
+    return profiles.map((p) => {
+      let effectiveKyc = p.kycStatus;
+      const hasPending = pendingSubmissionUserIds.has(p.id);
+      const hasApproved = approvedSubmissionUserIds.has(p.id);
+      const hasRejected = rejectedSubmissionUserIds.has(p.id);
+
+      if (hasApproved) {
+        effectiveKyc = 'approved';
+      } else if (hasRejected) {
+        effectiveKyc = 'rejected';
+      } else if (hasPending) {
+        effectiveKyc = 'pending';
+      } else if (effectiveKyc === 'pending') {
+        effectiveKyc = 'not_submitted';
+      }
+      return effectiveKyc !== p.kycStatus ? { ...p, kycStatus: effectiveKyc } : p;
+    });
+  }, [profiles, pendingSubmissionUserIds, approvedSubmissionUserIds, rejectedSubmissionUserIds]);
+
   const currentProfile = useMemo(
-    () => profiles.find((p) => p.id === currentUserId) ?? null,
-    [profiles, currentUserId]
+    () => enhancedProfiles.find((p) => p.id === currentUserId) ?? null,
+    [enhancedProfiles, currentUserId]
   );
 
   const currentRole = useMemo<AppRole>(() => {
@@ -454,8 +487,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const adminIds = new Set(
       userRoles.filter((r) => r.role !== 'customer').map((r) => r.userId)
     );
-    return profiles.filter((p) => !adminIds.has(p.id));
-  }, [profiles, userRoles]);
+    return enhancedProfiles.filter((p) => !adminIds.has(p.id));
+  }, [enhancedProfiles, userRoles]);
 
   const appendAudit = (params: {
     action: string;
@@ -2463,52 +2496,14 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return { ok: true, message: `KYC submission ${decision}.` };
     }
 
-    let target = kycSubmissions.find((k) => k.id === submissionId);
-    if (!target && submissionId.startsWith('synthetic-')) {
-      const syntheticUserId = submissionId.replace('synthetic-', '');
-      const profileTarget = profiles.find((p) => p.id === syntheticUserId);
-      if (profileTarget) {
-        target = {
-          id: submissionId,
-          userId: syntheticUserId,
-          providerName: 'Default IDV Check',
-          sanctionsStatus: 'pending',
-          livenessPassed: true,
-          fullName: profileTarget.fullName,
-          country: 'United States',
-          documentType: 'National ID',
-          documentNumber: `ID-${profileTarget.publicUserId}`,
-          submittedAt: new Date().toISOString(),
-          status: 'pending',
-          rejectionReason: null,
-          reviewedBy: null,
-          reviewedAt: null,
-        };
-        setKycSubmissions((prev) => [...prev, target!]);
-      }
-    }
+    const target = kycSubmissions.find((k) => k.id === submissionId);
     if (!target) return { ok: false, message: 'KYC submission not found.' };
     if (decision === 'rejected' && !rejectionReason?.trim()) {
       return { ok: false, message: 'Provide a rejection reason before rejecting KYC.' };
     }
     const now = new Date().toISOString();
-    setKycSubmissions((prev) => {
-      const exists = prev.some((k) => k.id === submissionId);
-      if (!exists && target) {
-        return [
-          ...prev,
-          {
-            ...target,
-            status: decision,
-            sanctionsStatus: decision === 'approved' ? 'clear' : target.sanctionsStatus,
-            livenessPassed: decision === 'approved' ? true : target.livenessPassed,
-            rejectionReason: decision === 'rejected' ? rejectionReason!.trim() : null,
-            reviewedBy: currentUserId,
-            reviewedAt: now,
-          },
-        ];
-      }
-      return prev.map((k) =>
+    setKycSubmissions((prev) =>
+      prev.map((k) =>
         k.id === submissionId
           ? {
               ...k,
@@ -2520,8 +2515,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               reviewedAt: now,
             }
           : k
-      );
-    });
+      )
+    );
     setProfiles((prev) =>
       prev.map((p) => (p.id === target.userId ? { ...p, kycStatus: decision } : p))
     );
