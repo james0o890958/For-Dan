@@ -40,6 +40,9 @@ export const LandingPage: React.FC = () => {
             <Link to="/markets" className="hover:text-[#111214] dark:hover:text-white whitespace-nowrap shrink-0">
               Markets
             </Link>
+            <Link to="/handbook" className="hover:text-[#111214] dark:hover:text-white whitespace-nowrap shrink-0 text-[#004AE2] font-semibold">
+              Operations Handbook
+            </Link>
             <Link to="/register" className="hover:text-[#111214] dark:hover:text-white whitespace-nowrap shrink-0">
               Create New Account
             </Link>

@@ -6,6 +6,7 @@ import express, {
   type Response,
   type Router,
 } from 'express';
+import path from 'path';
 import type { Pool } from 'pg';
 import { getEnvConfig } from './config';
 import { testDatabaseConnection } from './db';

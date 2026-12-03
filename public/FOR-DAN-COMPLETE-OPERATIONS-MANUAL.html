@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>For-Dan Complete Operations Manual</title>
+  <style>
+    @media print {
+      body { font-size: 11pt; color: #111; }
+      .page-break { page-break-after: always; }
+      .cover-page { page-break-after: always; text-align: center; padding-top: 20vh; }
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.6;
+      color: #333;
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 40px;
+      background: #fff;
+    }
+    .cover-page {
+      text-align: center;
+      padding: 80px 20px;
+      border-bottom: 2px solid #eaeaea;
+      margin-bottom: 40px;
+    }
+    .cover-page h1 { font-size: 36px; color: #0f172a; margin-bottom: 10px; }
+    .cover-page h2 { font-size: 20px; color: #475569; font-weight: normal; margin-bottom: 40px; }
+    .cover-page .meta { font-size: 14px; color: #64748b; }
+    h1, h2, h3 { color: #0f172a; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; margin-top: 40px; }
+    table { width: 100%; border-collapse: collapse; margin: 20px 0; }
+    th, td { border: 1px solid #cbd5e1; padding: 10px 12px; text-align: left; font-size: 14px; }
+    th { background: #f1f5f9; color: #0f172a; }
+    code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-family: monospace; font-size: 13px; }
+    pre { background: #0f172a; color: #f8fafc; padding: 16px; border-radius: 8px; overflow-x: auto; font-size: 13px; }
+    .toc { background: #f8fafc; padding: 24px; border-radius: 8px; border: 1px solid #e2e8f0; margin-bottom: 40px; }
+    .toc ul { padding-left: 20px; }
+    .toc li { margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+
+  <div class="cover-page">
+    <h1>FOR-DAN CRYPTOCURRENCY EXCHANGE</h1>
+    <h2>Complete Operations Handbook & Platform Documentation</h2>
+    <div class="meta">
+      <p><strong>Version:</strong> 1.0.0 (Production Release)</p>
+      <p><strong>Customer Portal:</strong> <code>https://zoomex-one.com</code></p>
+      <p><strong>Administrative Portal:</strong> <code>https://admin.zoomex-one.com</code></p>
+      <p><strong>Date:</strong> December 2026</p>
+    </div>
+  </div>
+
+  <div class="toc">
+    <h3>Table of Contents</h3>
+    <ul>
+      <li>1. Executive Summary & Hostname Architecture</li>
+      <li>2. Customer Operations Manual (Step-by-Step)</li>
+      <li>3. Administrator Operations Manual (Step-by-Step)</li>
+      <li>4. Roles & Permissions Matrix</li>
+      <li>5. Technical Architecture & Behind-the-Scenes Workflow</li>
+      <li>6. Visual Workflow Diagrams</li>
+      <li>7. Feature Inventory & Implementation Status</li>
+    </ul>
+  </div>
+
+  <div class="page-break"></div>
+
+  <h1>1. Executive Summary & Hostname Architecture</h1>
+  <p>For-Dan is a production-grade cryptocurrency exchange platform. It enforces strict separation of concerns between retail customers and platform administrators via dual-hostname routing:</p>
+  <ul>
+    <li><strong>Customer Domain (<code>zoomex-one.com</code>)</strong>: Dedicated to retail customers for spot trading, wallet balances, crypto deposits, withdrawals, conversions, and security settings.</li>
+    <li><strong>Admin Domain (<code>admin.zoomex-one.com</code>)</strong>: Dedicated to platform administrators. Administrative API requests made from the customer domain are strictly rejected with <code>403 Forbidden</code>. Ordinary customer accounts attempting to log in on the admin domain are also rejected.</li>
+  </ul>
+
+  <h1>2. Customer Operations Manual</h1>
+  <h3>2.1 Registration</h3>
+  <ol>
+    <li>Navigate to <code>https://zoomex-one.com/register</code>.</li>
+    <li>Enter your email, secure password, full name, and optional referral code.</li>
+    <li>Click <strong>Create Account</strong> to initialize wallets and receive verification.</li>
+  </ol>
+
+  <h3>2.2 Deposits & Withdrawals</h3>
+  <ol>
+    <li>Navigate to <strong>Wallets > Deposit</strong> to view unique crypto deposit addresses and QR codes.</li>
+    <li>Navigate to <strong>Wallets > Withdrawal</strong> to transfer funds externally with 2FA verification.</li>
+  </ol>
+
+  <h3>2.3 Spot Trading & Conversion</h3>
+  <ol>
+    <li>Navigate to <strong>Trade</strong> to execute Market or Limit orders against real-time order books.</li>
+    <li>Navigate to <strong>Convert</strong> for instant asset swaps.</li>
+  </ol>
+
+  <h1>3. Administrator Operations Manual</h1>
+  <ol>
+    <li>Access <code>https://admin.zoomex-one.com/login</code> using authorized admin credentials.</li>
+    <li>Use <strong>Users</strong> to search customers, review KYC documents, suspend accounts, or adjust wallet balances.</li>
+    <li>Use <strong>Withdrawals</strong> to review and approve/reject pending transfers.</li>
+    <li>Use <strong>Audit Logs</strong> to inspect tamper-evident administrative actions.</li>
+  </ol>
+
+  <h1>4. Roles & Permissions Matrix</h1>
+  <table>
+    <tr>
+      <th>Role</th>
+      <th>Customer Trading</th>
+      <th>Admin Login</th>
+      <th>User Management</th>
+      <th>Withdrawal Approvals</th>
+      <th>KYC Reviews</th>
+      <th>Balance Adjustments</th>
+    </tr>
+    <tr>
+      <td><strong>Customer</strong></td>
+      <td>Yes</td>
+      <td>No (403)</td>
+      <td>No</td>
+      <td>No</td>
+      <td>No</td>
+      <td>No</td>
+    </tr>
+    <tr>
+      <td><strong>Operations Admin</strong></td>
+      <td>No</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+    </tr>
+    <tr>
+      <td><strong>Compliance Admin</strong></td>
+      <td>No</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+    </tr>
+    <tr>
+      <td><strong>Finance Admin</strong></td>
+      <td>No</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+    </tr>
+    <tr>
+      <td><strong>Super Admin</strong></td>
+      <td>No</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+      <td>Yes</td>
+    </tr>
+  </table>
+
+  <h1>5. Visual Workflow Diagrams</h1>
+  <pre>
+[Customer Browser] ---> (zoomex-one.com) ---> Express Middleware ---> PostgreSQL DB
+[Admin Browser]    ---> (admin.zoomex-one.com) ---> /api/admin/* (Strict Isolation) ---> Audit Log
+  </pre>
+
+</body>
+</html>

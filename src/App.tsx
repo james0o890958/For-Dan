@@ -7,6 +7,7 @@ import {
   getFrontendHostConfig,
 } from './utils/hostnameRouting';
 import { LandingPage } from './features/public/LandingPage';
+import { HandbookPage } from './features/public/HandbookPage';
 import {
   ForgotPasswordPage,
   LoginPage,
@@ -185,6 +186,7 @@ const HostAwareRoutes: React.FC = () => {
       <Routes>
         {/* Public */}
         <Route path="/" element={<LandingPage />} />
+        <Route path="/handbook" element={<HandbookPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
@@ -216,6 +218,7 @@ const HostAwareRoutes: React.FC = () => {
     <Routes>
       {/* Public */}
       <Route path="/" element={<LandingPage />} />
+      <Route path="/handbook" element={<HandbookPage />} />
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route path="/forgot-password" element={<ForgotPasswordPage />} />
