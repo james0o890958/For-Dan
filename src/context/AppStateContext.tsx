@@ -99,6 +99,7 @@ import {
   WATCHLIST_STORAGE_KEY,
 } from '../utils/overviewModel';
 import { getFrontendHostConfig, resolveTrustedRedirectUrl } from '../utils/hostnameRouting';
+import { deriveEffectiveKycStatus, getLatestKycSubmissionsByUser } from '../utils/kycStatus';
 
 export interface ActionResult {
   ok: boolean;
@@ -434,38 +435,17 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
-  const pendingSubmissionUserIds = useMemo(
-    () => new Set(kycSubmissions.filter((k) => k.status === 'pending').map((k) => k.userId)),
-    [kycSubmissions]
-  );
-  const approvedSubmissionUserIds = useMemo(
-    () => new Set(kycSubmissions.filter((k) => k.status === 'approved').map((k) => k.userId)),
-    [kycSubmissions]
-  );
-  const rejectedSubmissionUserIds = useMemo(
-    () => new Set(kycSubmissions.filter((k) => k.status === 'rejected').map((k) => k.userId)),
+  const latestKycByUser = useMemo(
+    () => getLatestKycSubmissionsByUser(kycSubmissions),
     [kycSubmissions]
   );
 
   const enhancedProfiles = useMemo(() => {
     return profiles.map((p) => {
-      let effectiveKyc = p.kycStatus;
-      const hasPending = pendingSubmissionUserIds.has(p.id);
-      const hasApproved = approvedSubmissionUserIds.has(p.id);
-      const hasRejected = rejectedSubmissionUserIds.has(p.id);
-
-      if (hasApproved) {
-        effectiveKyc = 'approved';
-      } else if (hasRejected) {
-        effectiveKyc = 'rejected';
-      } else if (hasPending) {
-        effectiveKyc = 'pending';
-      } else if (effectiveKyc === 'pending') {
-        effectiveKyc = 'not_submitted';
-      }
+      const effectiveKyc = deriveEffectiveKycStatus(p, latestKycByUser.get(p.id) ?? null);
       return effectiveKyc !== p.kycStatus ? { ...p, kycStatus: effectiveKyc } : p;
     });
-  }, [profiles, pendingSubmissionUserIds, approvedSubmissionUserIds, rejectedSubmissionUserIds]);
+  }, [profiles, latestKycByUser]);
 
   const currentProfile = useMemo(
     () => enhancedProfiles.find((p) => p.id === currentUserId) ?? null,
@@ -533,6 +513,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           depAddrRes,
           recAddrRes,
           ordersRes,
+          kycRes,
           bootstrapRes,
           invRes,
           tradingRes,
@@ -546,6 +527,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           exchangeApi.fetchAdminDepositAddresses(),
           exchangeApi.fetchAdminReceivingAddresses(),
           exchangeApi.fetchAdminPurchaseOrders(),
+          exchangeApi.fetchAdminKyc(),
           exchangeApi.fetchAdminBootstrap(),
           exchangeApi.fetchAdminInventory(),
           exchangeApi.fetchAdminTradingSummary(),
@@ -582,11 +564,16 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (ordersRes.ok && ordersRes.data) {
           setManualPurchaseOrders(ordersRes.data);
         }
+        if (kycRes.ok && kycRes.data) {
+          setKycSubmissions(kycRes.data);
+        }
         if (bootstrapRes.ok && bootstrapRes.data) {
           if (bootstrapRes.data.marketSettings) {
             setMarketSettings(bootstrapRes.data.marketSettings);
           }
-          setKycSubmissions(bootstrapRes.data.kycSubmissions);
+          if (!kycRes.ok) {
+            setKycSubmissions(bootstrapRes.data.kycSubmissions);
+          }
           setReconciliationRuns(bootstrapRes.data.reconciliationRuns);
           setNotificationCampaigns(bootstrapRes.data.notificationCampaigns);
         }
@@ -615,6 +602,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           depAddrRes,
           recAddrRes,
           ordersRes,
+          kycRes,
           bootstrapRes,
           invRes,
           tradingRes,
@@ -2498,6 +2486,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const target = kycSubmissions.find((k) => k.id === submissionId);
     if (!target) return { ok: false, message: 'KYC submission not found.' };
+    if (decision === 'approved' && target.sanctionsStatus === 'match') {
+      return { ok: false, message: 'KYC submission cannot be approved while sanctions status is match.' };
+    }
     if (decision === 'rejected' && !rejectionReason?.trim()) {
       return { ok: false, message: 'Provide a rejection reason before rejecting KYC.' };
     }
@@ -2508,8 +2499,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ? {
               ...k,
               status: decision,
-              sanctionsStatus: decision === 'approved' ? 'clear' : k.sanctionsStatus,
-              livenessPassed: decision === 'approved' ? true : k.livenessPassed,
+              sanctionsStatus: k.sanctionsStatus,
+              livenessPassed: k.livenessPassed,
               rejectionReason: decision === 'rejected' ? rejectionReason!.trim() : null,
               reviewedBy: currentUserId,
               reviewedAt: now,
@@ -2527,7 +2518,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       recordId: submissionId,
       details:
         decision === 'approved'
-          ? 'Approved customer KYC & sanctions verification.'
+          ? 'Approved manual customer KYC verification.'
           : `Rejected KYC verification: ${rejectionReason?.trim()}`,
     });
     return { ok: true, message: `KYC submission ${decision}.` };

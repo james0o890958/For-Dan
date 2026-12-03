@@ -353,7 +353,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             [userId]
           ),
           client.query(
-            `SELECT provider_name, provider_status, refresh_interval_seconds, last_synced_at::text AS last_synced_at
+            `SELECT provider_name, provider_status, refresh_interval_seconds, updated_at::text AS last_synced_at
              FROM public.market_settings
              WHERE id = 1
              LIMIT 1`

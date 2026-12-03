@@ -489,7 +489,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
              document_type, document_number_hash, sanctions_status, liveness_passed, status
            ) VALUES (
              $1, $2, 'Compliance Review Desk', $3, $4, $5,
-             $6, $7, 'pending', TRUE, 'pending'
+             $6, $7, 'pending', FALSE, 'pending'
            )
            RETURNING id, user_id, provider_name, provider_applicant_id, full_name, country,
                      document_type, sanctions_status, liveness_passed, status, rejection_reason,
@@ -582,7 +582,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
       const data = await runInTx(async (client) => {
         const [msRes, kycRes, reconRes, campRes] = await Promise.all([
           client.query(
-            `SELECT provider_name, provider_status, refresh_interval_seconds, last_synced_at::text AS last_synced_at
+            `SELECT provider_name, provider_status, refresh_interval_seconds, updated_at::text AS last_synced_at
              FROM public.market_settings
              WHERE id = 1
              LIMIT 1`
@@ -621,6 +621,47 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
       });
 
       res.json({ ok: true, data });
+    })
+  );
+
+  router.get(
+    '/admin/kyc',
+    auth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const statusParam =
+        typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+      if (
+        statusParam &&
+        statusParam !== 'all' &&
+        statusParam !== 'pending' &&
+        statusParam !== 'approved' &&
+        statusParam !== 'rejected'
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'status filter must be pending, approved, or rejected.',
+        });
+        return;
+      }
+
+      const rows = await runInTx(async (client) => {
+        const hasStatusFilter = Boolean(statusParam && statusParam !== 'all');
+        const result = await client.query(
+          `SELECT id, user_id, provider_name, provider_applicant_id, full_name, country,
+                  document_type, sanctions_status, liveness_passed, status, rejection_reason,
+                  reviewed_by, reviewed_at::text AS reviewed_at, submitted_at::text AS submitted_at
+           FROM public.kyc_submissions
+           ${hasStatusFilter ? 'WHERE status = $1' : ''}
+           ORDER BY submitted_at DESC
+           LIMIT 300`,
+          hasStatusFilter ? [statusParam] : []
+        );
+        return result.rows.map(mapKycRow);
+      });
+
+      res.json({ ok: true, data: rows });
     })
   );
 
@@ -1269,11 +1310,10 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
            SET provider_name = $1,
                provider_status = $2,
                refresh_interval_seconds = $3,
-               last_synced_at = NOW(),
                updated_by = $4,
                updated_at = NOW()
            WHERE id = 1
-           RETURNING provider_name, provider_status, refresh_interval_seconds, last_synced_at::text AS last_synced_at`,
+           RETURNING provider_name, provider_status, refresh_interval_seconds, updated_at::text AS last_synced_at`,
           [
             typeof providerName === 'string' && providerName.trim() ? providerName.trim() : cur.provider_name,
             cleanStatus ?? cur.provider_status,
@@ -1462,6 +1502,14 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           } as const;
         }
 
+        if (decision === 'approved' && row.sanctions_status === 'match') {
+          return {
+            status: 409,
+            code: 'SANCTIONS_MATCH',
+            message: 'KYC submission cannot be approved while sanctions status is match.',
+          } as const;
+        }
+
         const ownerId = String(row.user_id);
         await client.query('SELECT public.acquire_user_account_lock($1)', [ownerId]);
 
@@ -1473,13 +1521,12 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         const updKyc = await client.query(
           `UPDATE public.kyc_submissions
            SET status = $2,
-               sanctions_status = $3,
-               rejection_reason = $4,
-               reviewed_by = $5,
+               rejection_reason = $3,
+               reviewed_by = $4,
                reviewed_at = NOW()
            WHERE id = $1
            RETURNING *`,
-          [kycId, decision, decision === 'approved' ? 'clear' : row.sanctions_status, decision === 'rejected' ? cleanReason : null, actor.userId]
+          [kycId, decision, decision === 'rejected' ? cleanReason : null, actor.userId]
         );
 
         await client.query(`UPDATE public.profiles SET kyc_status = $2 WHERE id = $1`, [ownerId, decision]);
@@ -1497,7 +1544,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
             profRes.rows[0]?.public_user_id ?? null,
             kycId,
             decision === 'approved'
-              ? 'Approved KYC verification and cleared sanctions screening.'
+              ? 'Approved manual KYC verification review.'
               : `Rejected KYC verification: ${cleanReason}`,
           ]
         );

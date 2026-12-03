@@ -314,6 +314,10 @@ export const exchangeApi = {
 
   // Admin customers, ledger, deposits, inventory & operations
   fetchAdminBootstrap: () => apiRequest<AdminBootstrapPayload>('/api/admin/bootstrap'),
+  fetchAdminKyc: (status?: KycSubmission['status']) => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return apiRequest<KycSubmission[]>(`/api/admin/kyc${qs}`);
+  },
   fetchAdminCustomers: () => apiRequest<AdminCustomersPayload>('/api/admin/customers'),
   fetchAdminLedger: () => apiRequest<AdminLedgerPayload>('/api/admin/ledger'),
   fetchAdminInventory: () => apiRequest<AdminInventoryPayload>('/api/admin/inventory'),
