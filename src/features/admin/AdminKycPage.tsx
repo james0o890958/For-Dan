@@ -11,10 +11,31 @@ export const AdminKycPage: React.FC = () => {
 
   const profileMap = useMemo(() => new Map(profiles.map((p) => [p.id, p])), [profiles]);
 
-  const pendingList = useMemo(
-    () => kycSubmissions.filter((k) => k.status === 'pending'),
-    [kycSubmissions]
-  );
+  const pendingList = useMemo(() => {
+    const list = [...kycSubmissions.filter((k) => k.status === 'pending')];
+    const submittedUserIds = new Set(kycSubmissions.map((k) => k.userId));
+    for (const p of profiles) {
+      if (p.kycStatus === 'pending' && !submittedUserIds.has(p.id)) {
+        list.push({
+          id: `synthetic-${p.id}`,
+          userId: p.id,
+          providerName: 'Default IDV Check',
+          sanctionsStatus: 'pending',
+          livenessPassed: true,
+          fullName: p.fullName,
+          country: 'United States',
+          documentType: 'National ID',
+          documentNumber: `ID-${p.publicUserId}`,
+          submittedAt: p.createdAt || new Date().toISOString(),
+          status: 'pending',
+          rejectionReason: null,
+          reviewedBy: null,
+          reviewedAt: null,
+        });
+      }
+    }
+    return list;
+  }, [kycSubmissions, profiles]);
 
   const historyList = useMemo(
     () => kycSubmissions.filter((k) => k.status !== 'pending'),

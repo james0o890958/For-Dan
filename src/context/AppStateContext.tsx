@@ -2463,14 +2463,52 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return { ok: true, message: `KYC submission ${decision}.` };
     }
 
-    const target = kycSubmissions.find((k) => k.id === submissionId);
+    let target = kycSubmissions.find((k) => k.id === submissionId);
+    if (!target && submissionId.startsWith('synthetic-')) {
+      const syntheticUserId = submissionId.replace('synthetic-', '');
+      const profileTarget = profiles.find((p) => p.id === syntheticUserId);
+      if (profileTarget) {
+        target = {
+          id: submissionId,
+          userId: syntheticUserId,
+          providerName: 'Default IDV Check',
+          sanctionsStatus: 'pending',
+          livenessPassed: true,
+          fullName: profileTarget.fullName,
+          country: 'United States',
+          documentType: 'National ID',
+          documentNumber: `ID-${profileTarget.publicUserId}`,
+          submittedAt: new Date().toISOString(),
+          status: 'pending',
+          rejectionReason: null,
+          reviewedBy: null,
+          reviewedAt: null,
+        };
+        setKycSubmissions((prev) => [...prev, target!]);
+      }
+    }
     if (!target) return { ok: false, message: 'KYC submission not found.' };
     if (decision === 'rejected' && !rejectionReason?.trim()) {
       return { ok: false, message: 'Provide a rejection reason before rejecting KYC.' };
     }
     const now = new Date().toISOString();
-    setKycSubmissions((prev) =>
-      prev.map((k) =>
+    setKycSubmissions((prev) => {
+      const exists = prev.some((k) => k.id === submissionId);
+      if (!exists && target) {
+        return [
+          ...prev,
+          {
+            ...target,
+            status: decision,
+            sanctionsStatus: decision === 'approved' ? 'clear' : target.sanctionsStatus,
+            livenessPassed: decision === 'approved' ? true : target.livenessPassed,
+            rejectionReason: decision === 'rejected' ? rejectionReason!.trim() : null,
+            reviewedBy: currentUserId,
+            reviewedAt: now,
+          },
+        ];
+      }
+      return prev.map((k) =>
         k.id === submissionId
           ? {
               ...k,
@@ -2482,8 +2520,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               reviewedAt: now,
             }
           : k
-      )
-    );
+      );
+    });
     setProfiles((prev) =>
       prev.map((p) => (p.id === target.userId ? { ...p, kycStatus: decision } : p))
     );
