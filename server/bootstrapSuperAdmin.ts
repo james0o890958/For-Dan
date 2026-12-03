@@ -15,7 +15,7 @@ export const INITIAL_ADMIN_ROLE: Exclude<AppRole, 'customer'> = 'super_admin';
 export const INITIAL_ADMIN_DEFAULT_NAME = 'Platform Administrator';
 export const BOOTSTRAP_AUDIT_ACTION = 'INITIAL_SUPER_ADMIN_BOOTSTRAP';
 const BOOTSTRAP_ADVISORY_LOCK_KEY = 88420101;
-const MIN_ADMIN_PASSWORD_LENGTH = 12;
+export const MIN_ADMIN_PASSWORD_LENGTH = 12;
 
 export type BootstrapStatus =
   | 'created_and_promoted'
@@ -86,12 +86,12 @@ export function normalizeBootstrapEmail(email?: string | null): string {
   return typeof email === 'string' ? email.trim().toLowerCase() : '';
 }
 
-function generateCandidatePublicUserId(): string {
+export function generateCandidatePublicUserId(): string {
   const randomDigits = crypto.randomInt(100000000, 1000000000);
   return String(randomDigits);
 }
 
-function generateCandidateReferralCode(): string {
+export function generateCandidateReferralCode(): string {
   return `FD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
