@@ -1002,8 +1002,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
     }
 
+    let res: Response;
     try {
-      const res = await fetch('/api/auth/register', {
+      res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
@@ -1017,37 +1018,50 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           referralCode: input.referralCode?.trim() || undefined,
         }),
       });
-      const json = await res.json();
-      if (!res.ok || !json?.ok) {
-        return {
-          ok: false,
-          code: typeof json?.code === 'string' ? json.code : undefined,
-          message: json?.message || 'Unable to register account.',
-        };
-      }
-      if (json?.requiresEmailVerification || !json?.data?.profile) {
-        return {
-          ok: true,
-          requiresEmailVerification: true,
-          email: typeof json?.email === 'string' ? json.email : email,
-          resendCooldownSeconds:
-            typeof json?.resendCooldownSeconds === 'number' ? json.resendCooldownSeconds : 60,
-          message:
-            json?.message ||
-            'Account created. Enter the 6-digit verification code sent to your email address.',
-        };
-      }
-      hydrateAuthenticatedSnapshot(json.data);
-      return {
-        ok: true,
-        message: json.message || 'Account created with 0.00 starting balances.',
-      };
-    } catch {
+    } catch (networkErr) {
+      console.error('Registration network failure:', networkErr instanceof Error ? networkErr.message : networkErr);
       return {
         ok: false,
-        message: 'Registration service is unreachable.',
+        message: 'Registration service is unreachable (network connection error).',
       };
     }
+
+    let json: any;
+    try {
+      json = await res.json();
+    } catch (parseErr) {
+      console.error('Registration invalid JSON response from server:', parseErr instanceof Error ? parseErr.message : parseErr);
+      return {
+        ok: false,
+        message: `Registration service returned an invalid response (HTTP ${res.status}).`,
+      };
+    }
+
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        code: typeof json?.code === 'string' ? json.code : undefined,
+        message: json?.message || `Registration failed with status ${res.status}.`,
+      };
+    }
+
+    if (json?.requiresEmailVerification || !json?.data?.profile) {
+      return {
+        ok: true,
+        requiresEmailVerification: true,
+        email: typeof json?.email === 'string' ? json.email : email,
+        resendCooldownSeconds:
+          typeof json?.resendCooldownSeconds === 'number' ? json.resendCooldownSeconds : 60,
+        message:
+          json?.message ||
+          'Account created. Enter the 6-digit verification code sent to your email address.',
+      };
+    }
+    hydrateAuthenticatedSnapshot(json.data);
+    return {
+      ok: true,
+      message: json.message || 'Account created with 0.00 starting balances.',
+    };
   };
 
   const verifyEmailCode = async (

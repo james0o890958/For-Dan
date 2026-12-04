@@ -891,6 +891,11 @@ export function createAuthRouterWithLimiters(
           );
         });
       } catch (dbErr) {
+        console.error('Registration database profile/wallet error:', {
+          code: (dbErr as { code?: string })?.code,
+          constraint: (dbErr as { constraint?: string })?.constraint,
+          message: dbErr instanceof Error ? dbErr.message : String(dbErr),
+        });
         try {
           await deleteAuthUserFn(authUserId);
         } catch (cleanupErr) {
