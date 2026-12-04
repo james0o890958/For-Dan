@@ -169,7 +169,9 @@ export const SettingsPage: React.FC = () => {
     theme,
     toggleTheme,
     updateCustomerProfile,
-    toggleTwoFactor,
+    setupTwoFactor,
+    verifyTwoFactorSetup,
+    disableTwoFactor,
     logout,
     updatePassword,
     isAdmin,
@@ -180,7 +182,17 @@ export const SettingsPage: React.FC = () => {
   const [phone, setPhone] = useState(currentProfile?.phone ?? '');
   const [langOpen, setLangOpen] = useState(false);
   const [profileMsg, setProfileMsg] = useState<string | null>(null);
-  const [twoFaMsg, setTwoFaMsg] = useState<string | null>(null);
+  const [twoFaMsg, setTwoFaMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [totpSetup, setTotpSetup] = useState<{
+    manualEntryKey: string;
+    otpauthUri: string;
+    qrCodeDataUrl: string;
+  } | null>(null);
+  const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [totpBusy, setTotpBusy] = useState(false);
+  const [showDisableTotp, setShowDisableTotp] = useState(false);
+  const [disableTotpPassword, setDisableTotpPassword] = useState('');
+  const [disableTotpCode, setDisableTotpCode] = useState('');
 
   const [currentPwd, setCurrentPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
@@ -302,9 +314,9 @@ export const SettingsPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="pt-4 border-t border-[#E2E4E9] dark:border-[#22242A] space-y-3">
-            <h2 className="text-sm font-semibold">Security & Preferences</h2>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="pt-4 border-t border-[#E2E4E9] dark:border-[#22242A] space-y-4">
+            <h2 className="text-sm font-semibold">Security &amp; Preferences</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <button
                 type="button"
                 onClick={toggleTheme}
@@ -320,28 +332,225 @@ export const SettingsPage: React.FC = () => {
                 <BookOpen className="w-4 h-4 shrink-0" />
                 <span>Market Overview</span>
               </Link>
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await toggleTwoFactor(!currentProfile.twoFactorEnabled);
-                  setTwoFaMsg(res.message);
-                }}
-                className="p-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] flex items-center justify-between gap-2"
-              >
-                <span className="flex items-center gap-1.5">
-                  <KeyRound className="w-4 h-4 shrink-0" />
-                  <span>2FA Withdrawals</span>
-                </span>
+            </div>
+
+            {/* Optional Authenticator App (TOTP) */}
+            <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 shrink-0 text-[#004AE2] dark:text-[#60A5FA]" />
+                  <div>
+                    <p className="text-xs font-semibold">
+                      Optional Authenticator App (2FA)
+                    </p>
+                    <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                      {currentProfile.twoFactorEnabled
+                        ? 'Authenticator protection is active for withdrawal confirmations.'
+                        : 'Optional: you are not required to install an authenticator app. Without it, withdrawals use your account password and Dual-Control admin review.'}
+                    </p>
+                  </div>
+                </div>
                 <span
-                  className={`font-semibold ${
-                    currentProfile.twoFactorEnabled ? 'text-[#10C478]' : 'text-[#D97706]'
+                  className={`text-xs font-semibold ${
+                    currentProfile.twoFactorEnabled
+                      ? 'text-[#10C478]'
+                      : 'text-[#686D76] dark:text-[#9CA0A8]'
                   }`}
                 >
-                  {currentProfile.twoFactorEnabled ? 'Enabled' : 'Enable'}
+                  {currentProfile.twoFactorEnabled ? 'Enabled' : 'Optional · Not Enabled'}
                 </span>
-              </button>
+              </div>
+
+              {!currentProfile.twoFactorEnabled && !totpSetup && (
+                <button
+                  type="button"
+                  disabled={totpBusy}
+                  onClick={async () => {
+                    setTotpBusy(true);
+                    setTwoFaMsg(null);
+                    const res = await setupTwoFactor();
+                    setTotpBusy(false);
+                    if (!res.ok || !res.setup) {
+                      setTwoFaMsg({ ok: false, text: res.message });
+                      return;
+                    }
+                    setTotpSetup(res.setup);
+                    setTwoFaMsg({ ok: true, text: res.message });
+                  }}
+                  className="px-4 h-9 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-55"
+                >
+                  {totpBusy ? 'Generating Setup Key...' : 'Set Up Authenticator App (Optional)'}
+                </button>
+              )}
+
+              {!currentProfile.twoFactorEnabled && totpSetup && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setTotpBusy(true);
+                    setTwoFaMsg(null);
+                    const res = await verifyTwoFactorSetup(totpVerifyCode);
+                    setTotpBusy(false);
+                    setTwoFaMsg({ ok: res.ok, text: res.message });
+                    if (res.ok) {
+                      setTotpSetup(null);
+                      setTotpVerifyCode('');
+                    }
+                  }}
+                  className="space-y-3 pt-2 border-t border-[#E2E4E9] dark:border-[#22242A]"
+                >
+                  <div className="flex flex-col sm:flex-row gap-4 items-start">
+                    <img
+                      src={totpSetup.qrCodeDataUrl}
+                      alt="Authenticator QR Code"
+                      className="w-36 h-36 rounded-xl bg-white p-2 border border-[#E2E4E9]"
+                    />
+                    <div className="space-y-2 text-xs">
+                      <p className="text-[#686D76] dark:text-[#9CA0A8]">
+                        Scan this QR code with any standard TOTP authenticator app, or enter the setup key manually:
+                      </p>
+                      <p className="font-mono-num font-semibold break-all px-3 py-2 rounded-lg bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A]">
+                        {totpSetup.manualEntryKey}
+                      </p>
+                      <div>
+                        <label htmlFor="totp-verify-code" className="block text-xs font-medium mb-1">
+                          Enter 6-Digit Authenticator Code to Activate
+                        </label>
+                        <input
+                          id="totp-verify-code"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={totpVerifyCode}
+                          onChange={(e) =>
+                            setTotpVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                          }
+                          placeholder="000000"
+                          className="w-40 h-10 px-3 rounded-xl bg-white dark:bg-[#141518] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm tracking-[0.2em] text-center"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="submit"
+                      disabled={totpBusy || totpVerifyCode.length !== 6}
+                      className="px-4 h-9 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-55"
+                    >
+                      {totpBusy ? 'Verifying...' : 'Verify & Activate 2FA'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTotpSetup(null);
+                        setTotpVerifyCode('');
+                        setTwoFaMsg(null);
+                      }}
+                      className="px-4 h-9 rounded-full bg-[#E8EAEE] dark:bg-[#242528] text-xs font-semibold"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {currentProfile.twoFactorEnabled && !showDisableTotp && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDisableTotp(true);
+                    setTwoFaMsg(null);
+                  }}
+                  className="px-4 h-9 rounded-full bg-[#E8EAEE] dark:bg-[#242528] text-xs font-semibold hover:opacity-90"
+                >
+                  Disable Authenticator App
+                </button>
+              )}
+
+              {currentProfile.twoFactorEnabled && showDisableTotp && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setTotpBusy(true);
+                    setTwoFaMsg(null);
+                    const res = await disableTwoFactor(disableTotpPassword, disableTotpCode);
+                    setTotpBusy(false);
+                    setTwoFaMsg({ ok: res.ok, text: res.message });
+                    if (res.ok) {
+                      setShowDisableTotp(false);
+                      setDisableTotpPassword('');
+                      setDisableTotpCode('');
+                    }
+                  }}
+                  className="space-y-3 pt-2 border-t border-[#E2E4E9] dark:border-[#22242A]"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="disable-totp-pwd" className="block text-xs font-medium mb-1">
+                        Current Password
+                      </label>
+                      <input
+                        id="disable-totp-pwd"
+                        type="password"
+                        value={disableTotpPassword}
+                        onChange={(e) => setDisableTotpPassword(e.target.value)}
+                        required
+                        className="w-full h-10 px-3 rounded-xl bg-white dark:bg-[#141518] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="disable-totp-code" className="block text-xs font-medium mb-1">
+                        Current 6-Digit Authenticator Code
+                      </label>
+                      <input
+                        id="disable-totp-code"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={disableTotpCode}
+                        onChange={(e) =>
+                          setDisableTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                        }
+                        placeholder="000000"
+                        required
+                        className="w-full h-10 px-3 rounded-xl bg-white dark:bg-[#141518] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="submit"
+                      disabled={totpBusy || !disableTotpPassword || disableTotpCode.length !== 6}
+                      className="px-4 h-9 rounded-full bg-[#F0525E] text-white text-xs font-semibold disabled:opacity-55"
+                    >
+                      {totpBusy ? 'Disabling...' : 'Confirm Disable 2FA'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDisableTotp(false);
+                        setDisableTotpPassword('');
+                        setDisableTotpCode('');
+                      }}
+                      className="px-4 h-9 rounded-full bg-[#E8EAEE] dark:bg-[#242528] text-xs font-semibold"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {twoFaMsg && (
+                <p
+                  role="status"
+                  className={`text-xs font-medium ${
+                    twoFaMsg.ok ? 'text-[#10C478]' : 'text-[#F0525E]'
+                  }`}
+                >
+                  {twoFaMsg.text}
+                </p>
+              )}
             </div>
-            {twoFaMsg && <p className="text-xs font-medium text-[#10C478]">{twoFaMsg}</p>}
           </div>
         </section>
 

@@ -753,7 +753,7 @@ test('Seeded super_admin authenticates through https://admin.zoomex-one.com whil
                 refresh_token: 'seeded-admin-refresh',
                 expires_in: 3600,
               },
-              user: { id: seededUserId },
+              user: { id: seededUserId, email_confirmed_at: '2026-01-01T00:00:00.000Z' },
             },
             error: null,
           };

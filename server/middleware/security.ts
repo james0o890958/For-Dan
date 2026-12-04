@@ -130,8 +130,12 @@ const FORM_CONTENT_TYPES = [
 ];
 const JSON_REQUIRED_AUTH_PATHS = new Set([
   '/api/auth/register',
+  '/api/auth/verify-email',
+  '/api/auth/resend-verification',
   '/api/auth/login',
   '/api/auth/recover',
+  '/api/auth/recover/verify',
+  '/api/auth/recover/reset',
   '/api/auth/update-password',
 ]);
 

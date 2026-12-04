@@ -4,6 +4,8 @@ import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
 import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
+import { getSupabaseAdminClient, getSupabaseAuthClient } from '../supabase';
+import { verifyTotpCode } from '../services/totp';
 import {
   getAssetUsdtLivePrice,
   type UnavailableLivePriceResult,
@@ -34,6 +36,8 @@ export interface WithdrawalsRouterOptions {
   pool?: Pool;
   authMiddleware?: RequestHandler;
   preferDbPrice?: boolean;
+  totpEncryptionKey?: string;
+  verifyPasswordFn?: (email: string, password: string) => Promise<boolean>;
   getAssetUsdtPriceFn?: (
     assetSymbol: string,
     options?: { maxAgeSeconds?: number; preferDbPrice?: boolean }
@@ -108,6 +112,27 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
     options?.getAssetUsdtPriceFn ??
     ((asset: string, opts?: { maxAgeSeconds?: number; preferDbPrice?: boolean }) =>
       getAssetUsdtLivePrice(asset, { preferDbPrice, ...opts }));
+
+  const verifyUserPassword = async (email: string, password: string): Promise<boolean> => {
+    if (options?.verifyPasswordFn) {
+      return options.verifyPasswordFn(email, password);
+    }
+    const authClient = getSupabaseAuthClient();
+    const adminClient = getSupabaseAdminClient();
+    if (!authClient || !adminClient) {
+      return false;
+    }
+    const verify = await authClient.auth.signInWithPassword({ email, password });
+    const tempToken = verify.data?.session?.access_token;
+    if (tempToken) {
+      try {
+        await adminClient.auth.admin.signOut(tempToken, 'local');
+      } catch {
+        // Best-effort cleanup of temporary verification session
+      }
+    }
+    return Boolean(!verify.error && verify.data?.user);
+  };
 
   async function runInTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     if (!options?.pool) {
@@ -197,6 +222,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
       grossAmount,
       amount,
       twoFactorCode,
+      currentPassword,
       idempotencyKey,
     } = req.body ?? {};
 
@@ -205,6 +231,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
     const cleanedAddr = typeof destinationAddress === 'string' ? destinationAddress.trim() : '';
     const cleanedMemo = typeof memoOrTag === 'string' && memoOrTag.trim() ? memoOrTag.trim() : null;
     const cleaned2fa = typeof twoFactorCode === 'string' ? twoFactorCode.trim() : '';
+    const cleanedPassword = typeof currentPassword === 'string' ? currentPassword : '';
     const rawAmount = grossAmount !== undefined ? grossAmount : amount;
 
     if (!cleanedAsset || !cleanedNet || !cleanedAddr) {
@@ -212,15 +239,6 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
         ok: false,
         code: 'VALIDATION_ERROR',
         message: 'assetSymbol, networkCode, and destinationAddress are required.',
-      });
-      return;
-    }
-
-    if (!/^\d{6}$/.test(cleaned2fa)) {
-      res.status(400).json({
-        ok: false,
-        code: 'VALIDATION_ERROR',
-        message: 'Enter a valid 6-digit 2FA confirmation code.',
       });
       return;
     }
@@ -278,14 +296,18 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
 
         const [profRes, netRes] = await Promise.all([
           client.query<{
+            email: string;
             account_status: AccountStatus;
             kyc_status: KycStatus;
             totp_enabled: boolean;
+            totp_secret_encrypted: string | null;
+            totp_last_used_step: string | number | null;
           }>(
-            `SELECT account_status, kyc_status, totp_enabled
+            `SELECT email, account_status, kyc_status, totp_enabled,
+                    totp_secret_encrypted, totp_last_used_step
              FROM public.profiles
              WHERE id = $1
-             FOR KEY SHARE`,
+             FOR UPDATE`,
             [actor.userId]
           ),
           client.query<{
@@ -326,12 +348,57 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
             message: 'Approved KYC verification is required before withdrawing funds.',
           } as const;
         }
-        if (!profile.totp_enabled) {
-          return {
-            status: 400,
-            code: 'TWO_FACTOR_REQUIRED',
-            message: 'Enable Two-Factor Authentication (2FA) in Settings before requesting withdrawals.',
-          } as const;
+
+        const hasGenuineTotp = Boolean(profile.totp_enabled && profile.totp_secret_encrypted);
+        let twoFactorVerified = false;
+        let matchedTotpStep: number | null = null;
+
+        if (hasGenuineTotp) {
+          if (!/^\d{6}$/.test(cleaned2fa)) {
+            return {
+              status: 400,
+              code: 'VALIDATION_ERROR',
+              message: 'Enter a valid 6-digit authenticator code.',
+            } as const;
+          }
+          const check = verifyTotpCode({
+            encryptedSecret: profile.totp_secret_encrypted!,
+            code: cleaned2fa,
+            lastUsedStep: profile.totp_last_used_step,
+            explicitKey: options?.totpEncryptionKey,
+          });
+          if (!check.valid || check.matchedStep === null) {
+            return {
+              status: 400,
+              code: 'INVALID_TOTP_CODE',
+              message:
+                check.reason === 'replayed'
+                  ? 'This authenticator code has already been used. Wait for the next 30-second code.'
+                  : 'Invalid authenticator verification code.',
+            } as const;
+          }
+          twoFactorVerified = true;
+          matchedTotpStep = check.matchedStep;
+        } else {
+          if (!cleanedPassword) {
+            return {
+              status: 400,
+              code: 'PASSWORD_CONFIRMATION_REQUIRED',
+              message: 'Enter your account password to confirm this withdrawal request.',
+            } as const;
+          }
+          const passwordValid = await verifyUserPassword(
+            profile.email || actor.email,
+            cleanedPassword
+          );
+          if (!passwordValid) {
+            return {
+              status: 401,
+              code: 'INVALID_CURRENT_PASSWORD',
+              message: 'Account password confirmation is incorrect.',
+            } as const;
+          }
+          twoFactorVerified = false;
         }
 
         const net = netRes.rows[0];
@@ -419,13 +486,20 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           [scaledToFixed(availAfter, 18), scaledToFixed(reservedAfter, 18), balRow.id]
         );
 
+        if (matchedTotpStep !== null) {
+          await client.query(
+            `UPDATE public.profiles SET totp_last_used_step = $2, updated_at = NOW() WHERE id = $1`,
+            [actor.userId, matchedTotpStep]
+          );
+        }
+
         const risk = priceUnavailableForRisk
           ? ({ riskLevel: 'high' as RiskLevel, requiredApprovals: 2 as const })
           : assessWithdrawalRisk({
               assetSymbol: net.asset_symbol,
               grossAmount: Number(scaledToFixed(roundedGross, 8)),
               estimatedUsdtPrice,
-              twoFactorVerified: true,
+              twoFactorVerified,
             });
 
         const wdId = crypto.randomUUID();
@@ -439,9 +513,9 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
              status, idempotency_key
            ) VALUES (
              $1, $2, $3, $4, $5, $6,
-             $7, $8, $9, $10, TRUE,
-             $11, 'pending', $12, 0, $13,
-             'PENDING_ADMIN_APPROVAL', $14
+             $7, $8, $9, $10, $11,
+             $12, 'pending', $13, 0, $14,
+             'PENDING_ADMIN_APPROVAL', $15
            )
            RETURNING *`,
           [
@@ -455,6 +529,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
             scaledToFixed(netFeeScaled, 18),
             scaledToFixed(platFeeScaled, 18),
             scaledToFixed(netAmountScaled, 18),
+            twoFactorVerified,
             risk.riskLevel,
             risk.requiredApprovals,
             net.required_confirmations,
@@ -502,13 +577,17 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           ]
         );
 
-        return { status: 201, data: mapWithdrawalRow(wdInsert.rows[0], []) } as const;
+        return {
+          status: 201,
+          data: mapWithdrawalRow(wdInsert.rows[0], []),
+        } as const;
       });
 
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
       }
+
       res.status(outcome.status).json({ ok: true, data: outcome.data });
     } catch (err) {
       const mapped = classifyPgError(err);
@@ -918,6 +997,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
+
         res.json({ ok: true, data: outcome.data });
       } catch (err) {
         const mapped = classifyPgError(err);
@@ -1084,6 +1164,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
+
         res.json({ ok: true, data: outcome.data });
       } catch (err) {
         const mapped = classifyPgError(err);

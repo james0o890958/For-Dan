@@ -29,6 +29,7 @@ import {
 } from './routes/referrals';
 import { createTradingRouter } from './routes/trading';
 import { createWithdrawalsRouter } from './routes/withdrawals';
+import { computeTotpCode, encryptTotpSecret } from './services/totp';
 import type { AccountStatus, AppRole, KycStatus } from '../src/types/domain';
 
 async function withRouterServer(
@@ -685,11 +686,16 @@ test('Trading router allows unverified KYC buy/sell/convert quote & atomic execu
   });
 });
 
-test('Withdrawals router enforces KYC + 2FA prerequisites and allows customer cancel without fake txHash', async () => {
+test('Withdrawals router enforces KYC + genuine TOTP / optional password verification and allows customer cancel without fake txHash', async () => {
   const userId = '22222222-2222-4222-8222-222222222222';
+  const totpKey = 'platform-upgrade-test-totp-key-32bytes!';
+  const rawSecret = 'JBSWY3DPEHPK3PXP';
+  const encryptedSecret = encryptTotpSecret(rawSecret, totpKey);
   const state = {
     kycStatus: 'not_submitted' as KycStatus,
     totpEnabled: false,
+    totpSecretEncrypted: null as string | null,
+    totpLastUsedStep: null as number | null,
     walletAvailable: '1000',
     walletReserved: '0',
     withdrawals: new Map<string, Record<string, unknown>>(),
@@ -709,17 +715,24 @@ test('Withdrawals router enforces KYC + 2FA prerequisites and allows customer ca
         const found = Array.from(state.withdrawals.values()).find((w) => w.idempotency_key === key);
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
       }
-      if (s.startsWith('SELECT account_status, kyc_status, totp_enabled')) {
+      if (s.startsWith('SELECT email, account_status, kyc_status, totp_enabled')) {
         return {
           rows: [
             {
+              email: 'wd@example.com',
               account_status: 'active',
               kyc_status: state.kycStatus,
               totp_enabled: state.totpEnabled,
+              totp_secret_encrypted: state.totpSecretEncrypted,
+              totp_last_used_step: state.totpLastUsedStep,
             },
           ],
           rowCount: 1,
         };
+      }
+      if (s.startsWith('UPDATE public.profiles SET totp_last_used_step')) {
+        state.totpLastUsedStep = Number(params[1]);
+        return { rows: [], rowCount: 1 };
       }
       if (s.includes('FROM public.networks')) {
         return {
@@ -762,18 +775,18 @@ test('Withdrawals router enforces KYC + 2FA prerequisites and allows customer ca
           network_fee: params[7],
           platform_fee: params[8],
           net_amount: params[9],
-          two_factor_verified: true,
-          risk_level: params[10],
+          two_factor_verified: Boolean(params[10]),
+          risk_level: params[11],
           kyt_status: 'pending',
-          required_approvals: params[11],
+          required_approvals: params[12],
           custody_tx_id: null,
           tx_hash: null,
           confirmations: 0,
-          required_confirmations: params[12],
+          required_confirmations: params[13],
           status: 'PENDING_ADMIN_APPROVAL',
           failure_reason: null,
           rejection_reason: null,
-          idempotency_key: params[13],
+          idempotency_key: params[14],
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         };
@@ -783,6 +796,9 @@ test('Withdrawals router enforces KYC + 2FA prerequisites and allows customer ca
       if (s.startsWith('SELECT * FROM public.withdrawals WHERE id = $1')) {
         const w = state.withdrawals.get(String(params[0] ?? ''));
         return { rows: w ? [w] : [], rowCount: w ? 1 : 0 };
+      }
+      if (s.startsWith('SELECT email, full_name FROM public.profiles')) {
+        return { rows: [{ email: 'wd@example.com', full_name: 'Withdrawal User' }], rowCount: 1 };
       }
       if (s.startsWith(`UPDATE public.withdrawals SET status = 'CANCELLED'`)) {
         const w = state.withdrawals.get(String(params[0] ?? ''));
@@ -833,6 +849,8 @@ test('Withdrawals router enforces KYC + 2FA prerequisites and allows customer ca
   const router = createWithdrawalsRouter({
     pool: mockPool,
     authMiddleware,
+    totpEncryptionKey: totpKey,
+    verifyPasswordFn: async (_email, pwd) => pwd === 'CorrectPass123!',
     getAssetUsdtPriceFn: async () => ({
       ok: true,
       pairSymbol: 'USDT/USDT',
@@ -853,14 +871,16 @@ test('Withdrawals router enforces KYC + 2FA prerequisites and allows customer ca
         networkCode: 'TRC-20',
         destinationAddress: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
         grossAmount: 100,
-        twoFactorCode: '123456',
+        currentPassword: 'CorrectPass123!',
       }),
     });
     assert.equal(blockedRes.status, 403);
 
-    // 2. Approved KYC + 2FA enabled succeeds -> PENDING_ADMIN_APPROVAL with null txHash
+    // 2. Approved KYC + genuine TOTP enabled succeeds -> PENDING_ADMIN_APPROVAL with null txHash
     state.kycStatus = 'approved';
     state.totpEnabled = true;
+    state.totpSecretEncrypted = encryptedSecret;
+    const validTotpCode = computeTotpCode(rawSecret, Math.floor(Date.now() / 1000 / 30));
 
     const createRes = await fetch(`${baseUrl}/api/withdrawals`, {
       method: 'POST',
@@ -870,7 +890,7 @@ test('Withdrawals router enforces KYC + 2FA prerequisites and allows customer ca
         networkCode: 'TRC-20',
         destinationAddress: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
         grossAmount: 100,
-        twoFactorCode: '123456',
+        twoFactorCode: validTotpCode,
         idempotencyKey: 'wd-test-1',
       }),
     });

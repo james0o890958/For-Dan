@@ -31,6 +31,9 @@ export interface ServerConfigStatus {
   isProduction: boolean;
   appUrlConfigured: boolean;
   appUrlError: string | null;
+  resendConfigured: boolean;
+  resendFromEmail: string;
+  totpEncryptionConfigured: boolean;
 }
 
 export function stripSurroundingQuotes(raw?: string): { value: string; hadQuotes: boolean } {
@@ -259,6 +262,11 @@ export function getEnvConfig() {
   const ipGeolocationApiKey =
     stripSurroundingQuotes(process.env.IP_GEOLOCATION_API_KEY).value || null;
   const trustedProxyHops = parseTrustedProxyHops(process.env.TRUSTED_PROXY_HOPS);
+  const resendApiKey = stripSurroundingQuotes(process.env.RESEND_API_KEY).value || null;
+  const resendFromEmail =
+    stripSurroundingQuotes(process.env.RESEND_FROM_EMAIL).value ||
+    'Zoomex <no-reply@zoomex-one.com>';
+  const totpEncryptionKey = stripSurroundingQuotes(process.env.TOTP_ENCRYPTION_KEY).value || null;
 
   const status: ServerConfigStatus = {
     supabaseUrlConfigured: Boolean(normalizedSupabaseUrl),
@@ -291,6 +299,9 @@ export function getEnvConfig() {
     isProduction,
     appUrlConfigured: Boolean(normalizedConfiguredAppUrl),
     appUrlError,
+    resendConfigured: Boolean(resendApiKey),
+    resendFromEmail,
+    totpEncryptionConfigured: Boolean(totpEncryptionKey || supabaseServiceRoleKey),
   };
 
   return {
@@ -303,6 +314,9 @@ export function getEnvConfig() {
     isProduction,
     ipGeolocationApiKey,
     trustedProxyHops,
+    resendApiKey,
+    resendFromEmail,
+    totpEncryptionKey,
     status,
   };
 }

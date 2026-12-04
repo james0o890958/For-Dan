@@ -144,6 +144,7 @@ export const WalletPage: React.FC<{
   const [wdMemoOrTag, setWdMemoOrTag] = useState('');
   const [wdGrossAmount, setWdGrossAmount] = useState('');
   const [wdTwoFactorCode, setWdTwoFactorCode] = useState('');
+  const [wdCurrentPassword, setWdCurrentPassword] = useState('');
   const [wdSubmitting, setWdSubmitting] = useState(false);
   const [wdCancellingId, setWdCancellingId] = useState<string | null>(null);
   const [wdFeedback, setWdFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -204,6 +205,7 @@ export const WalletPage: React.FC<{
     kycStatus: currentProfile?.kycStatus ?? 'not_submitted',
     twoFactorEnabled: Boolean(currentProfile?.twoFactorEnabled),
     twoFactorCode: wdTwoFactorCode,
+    currentPassword: wdCurrentPassword,
     network: activeWdNetwork,
     destinationAddress: wdDestinationAddress,
     memoOrTag: wdMemoOrTag,
@@ -279,7 +281,8 @@ export const WalletPage: React.FC<{
       destinationAddress: wdDestinationAddress,
       memoOrTag: wdMemoOrTag.trim() || undefined,
       grossAmount: Number(wdGrossAmount),
-      twoFactorCode: wdTwoFactorCode,
+      twoFactorCode: currentProfile.twoFactorEnabled ? wdTwoFactorCode : undefined,
+      currentPassword: !currentProfile.twoFactorEnabled ? wdCurrentPassword : undefined,
     });
     setWdSubmitting(false);
     setWdFeedback({ ok: res.ok, text: res.message });
@@ -288,6 +291,7 @@ export const WalletPage: React.FC<{
       setWdMemoOrTag('');
       setWdGrossAmount('');
       setWdTwoFactorCode('');
+      setWdCurrentPassword('');
     }
   };
 
@@ -846,7 +850,7 @@ export const WalletPage: React.FC<{
                 </span>
               </div>
 
-              {(currentProfile.kycStatus !== 'approved' || !currentProfile.twoFactorEnabled) && (
+              {currentProfile.kycStatus !== 'approved' && (
                 <div
                   role="alert"
                   className="p-4 rounded-xl bg-[#FEF3C7]/40 dark:bg-[#D97706]/15 border border-[#D97706]/40 flex items-start gap-3"
@@ -854,27 +858,15 @@ export const WalletPage: React.FC<{
                   <ShieldAlert className="w-5 h-5 text-[#D97706] shrink-0 mt-0.5" />
                   <div className="space-y-1.5 text-xs">
                     <p className="font-semibold text-[#111214] dark:text-[#F4F5F7]">
-                      Security Prerequisites Required Before Withdrawal Submission
+                      KYC Verification Required Before Withdrawal Submission
                     </p>
-                    <ul className="space-y-1 text-[#686D76] dark:text-[#9CA0A8]">
-                      {currentProfile.kycStatus !== 'approved' && (
-                        <li>
-                          Approved KYC verification is required (current status:{' '}
-                          <span className="font-semibold capitalize">{currentProfile.kycStatus.replace('_', ' ')}</span>).{' '}
-                          <Link to="/kyc" className="font-semibold text-[#004AE2] dark:text-[#60A5FA] hover:underline">
-                            Complete KYC &rarr;
-                          </Link>
-                        </li>
-                      )}
-                      {!currentProfile.twoFactorEnabled && (
-                        <li>
-                          Two-Factor Authentication (2FA) must be enabled for outgoing withdrawals.{' '}
-                          <Link to="/settings" className="font-semibold text-[#004AE2] dark:text-[#60A5FA] hover:underline">
-                            Enable 2FA in Settings &rarr;
-                          </Link>
-                        </li>
-                      )}
-                    </ul>
+                    <p className="text-[#686D76] dark:text-[#9CA0A8]">
+                      Approved KYC verification is required (current status:{' '}
+                      <span className="font-semibold capitalize">{currentProfile.kycStatus.replace('_', ' ')}</span>).{' '}
+                      <Link to="/kyc" className="font-semibold text-[#004AE2] dark:text-[#60A5FA] hover:underline">
+                        Complete KYC &rarr;
+                      </Link>
+                    </p>
                   </div>
                 </div>
               )}
@@ -1012,22 +1004,47 @@ export const WalletPage: React.FC<{
                     />
                   </div>
 
-                  <div>
-                    <label htmlFor="wd-2fa" className="block text-xs font-medium mb-1.5">
-                      2FA Confirmation Code (6 digits)
-                    </label>
-                    <input
-                      id="wd-2fa"
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={6}
-                      value={wdTwoFactorCode}
-                      onChange={(e) => setWdTwoFactorCode(e.target.value)}
-                      placeholder="123456"
-                      required
-                      className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm focus:outline-none focus:border-[#004AE2]"
-                    />
-                  </div>
+                  {currentProfile.twoFactorEnabled ? (
+                    <div>
+                      <label htmlFor="wd-2fa" className="block text-xs font-medium mb-1.5">
+                        Authenticator 2FA Code (6 digits)
+                      </label>
+                      <input
+                        id="wd-2fa"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={wdTwoFactorCode}
+                        onChange={(e) =>
+                          setWdTwoFactorCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                        }
+                        placeholder="000000"
+                        required
+                        className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm focus:outline-none focus:border-[#004AE2]"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label htmlFor="wd-pwd" className="block text-xs font-medium mb-1.5">
+                        Account Password Confirmation
+                      </label>
+                      <input
+                        id="wd-pwd"
+                        type="password"
+                        value={wdCurrentPassword}
+                        onChange={(e) => setWdCurrentPassword(e.target.value)}
+                        placeholder="Enter account password"
+                        required
+                        className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm focus:outline-none focus:border-[#004AE2]"
+                      />
+                      <p className="mt-1 text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                        Authenticator 2FA is optional. Password-confirmed withdrawals require Dual-Control (2 Admin Approvals).{' '}
+                        <Link to="/settings" className="text-[#004AE2] dark:text-[#60A5FA] hover:underline">
+                          Optional 2FA setup &rarr;
+                        </Link>
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 {/* Net Payout Summary */}
@@ -1087,7 +1104,6 @@ export const WalletPage: React.FC<{
                     wdSubmitting ||
                     currentProfile.accountStatus !== 'active' ||
                     currentProfile.kycStatus !== 'approved' ||
-                    !currentProfile.twoFactorEnabled ||
                     !activeWdNetwork?.isWithdrawalEnabled
                   }
                   className="w-full sm:w-auto px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"

@@ -217,10 +217,23 @@ export const exchangeApi = {
   fetchTransactions: () => apiRequest<TransactionsPayload>('/api/transactions'),
   updateProfile: (payload: { fullName: string; phone?: string | null; preferredLanguage: string }) =>
     apiRequest<Profile>('/api/account/profile', { method: 'PATCH', body: payload }),
-  setTwoFactorEnabled: (enabled: boolean) =>
-    apiRequest<{ twoFactorEnabled: boolean }>('/api/account/2fa', {
+  setupTwoFactor: () =>
+    apiRequest<{
+      manualEntryKey: string;
+      otpauthUri: string;
+      qrCodeDataUrl: string;
+    }>('/api/account/2fa/setup', {
       method: 'POST',
-      body: { enabled },
+    }),
+  verifyTwoFactorSetup: (code: string) =>
+    apiRequest<{ twoFactorEnabled: boolean }>('/api/account/2fa/verify', {
+      method: 'POST',
+      body: { code },
+    }),
+  disableTwoFactor: (currentPassword: string, code: string) =>
+    apiRequest<{ twoFactorEnabled: boolean }>('/api/account/2fa/disable', {
+      method: 'POST',
+      body: { currentPassword, code },
     }),
   fetchCustomerKyc: () => apiRequest<KycSubmission[]>('/api/kyc'),
   submitKyc: (payload: {
@@ -270,7 +283,8 @@ export const exchangeApi = {
     destinationAddress: string;
     memoOrTag?: string;
     grossAmount: number;
-    twoFactorCode: string;
+    twoFactorCode?: string;
+    currentPassword?: string;
     idempotencyKey?: string;
   }) => apiRequest<WithdrawalRequest>('/api/withdrawals', { method: 'POST', body: payload }),
   cancelWithdrawalRequest: (withdrawalId: string) =>

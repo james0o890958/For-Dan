@@ -222,5 +222,6 @@ test('listSqlMigrationFiles discovers all ordered versioned SQL migrations', asy
     '008_closed_account_integrity_hardening.sql',
     '009_manual_crypto_purchases.sql',
     '010_simplified_platform_upgrade.sql',
+    '011_email_verification_and_auth_security.sql',
   ]);
 });

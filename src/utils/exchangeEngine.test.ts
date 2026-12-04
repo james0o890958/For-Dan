@@ -114,7 +114,7 @@ test('applyDepositApproval credits customer balance exactly once and blocks dupl
   assert.equal(second.ok, false);
 });
 
-test('previewWithdrawal enforces 2FA, valid address, fees, and dual approval for high-value payouts', () => {
+test('previewWithdrawal supports genuine TOTP or password fallback with dual approval for un-TOTP or high-value payouts', () => {
   const invalidAddr = previewWithdrawal({
     accountStatus: 'active',
     kycStatus: 'approved',
@@ -143,6 +143,33 @@ test('previewWithdrawal enforces 2FA, valid address, fees, and dual approval for
   assert.equal(highValue.netReceived, 5998.5);
   assert.equal(highValue.riskLevel, 'high');
   assert.equal(highValue.requiredApprovals, 2);
+
+  const missingPasswordFallback = previewWithdrawal({
+    accountStatus: 'active',
+    kycStatus: 'approved',
+    twoFactorEnabled: false,
+    network: TRC20_NET,
+    destinationAddress: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
+    grossAmount: 100,
+    availableBalance: 10000,
+    estimatedUsdtPrice: 1,
+  });
+  assert.equal(missingPasswordFallback.valid, false);
+
+  const validPasswordFallback = previewWithdrawal({
+    accountStatus: 'active',
+    kycStatus: 'approved',
+    twoFactorEnabled: false,
+    currentPassword: 'Password123!',
+    network: TRC20_NET,
+    destinationAddress: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
+    grossAmount: 100,
+    availableBalance: 10000,
+    estimatedUsdtPrice: 1,
+  });
+  assert.equal(validPasswordFallback.valid, true);
+  assert.equal(validPasswordFallback.riskLevel, 'high');
+  assert.equal(validPasswordFallback.requiredApprovals, 2);
 });
 
 test('withdrawal dual-approval blocks same admin twice, settles only after finality, and refunds on failure', () => {

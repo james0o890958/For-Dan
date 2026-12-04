@@ -56,7 +56,8 @@ export function previewWithdrawal(params: {
   accountStatus: AccountStatus;
   kycStatus: KycStatus;
   twoFactorEnabled: boolean;
-  twoFactorCode: string;
+  twoFactorCode?: string;
+  currentPassword?: string;
   network: NetworkConfig | undefined;
   destinationAddress: string;
   memoOrTag?: string;
@@ -126,21 +127,27 @@ export function previewWithdrawal(params: {
     };
   }
 
-  if (!params.twoFactorEnabled) {
-    return {
-      ...empty,
-      error: 'Enable Two-Factor Authentication (2FA) in Settings before requesting withdrawals.',
-    };
-  }
-  if (!/^\d{6}$/.test(params.twoFactorCode.trim())) {
-    return { ...empty, error: 'Enter a valid 6-digit 2FA confirmation code.' };
+  let twoFactorVerified = false;
+  if (params.twoFactorEnabled) {
+    if (!/^\d{6}$/.test((params.twoFactorCode ?? '').trim())) {
+      return { ...empty, error: 'Enter a valid 6-digit authenticator verification code.' };
+    }
+    twoFactorVerified = true;
+  } else {
+    if (!(params.currentPassword ?? '').trim()) {
+      return {
+        ...empty,
+        error: 'Enter your account password to confirm this withdrawal request.',
+      };
+    }
+    twoFactorVerified = false;
   }
 
   const risk = assessWithdrawalRisk({
     assetSymbol: params.network.assetSymbol,
     grossAmount: params.grossAmount,
     estimatedUsdtPrice: params.estimatedUsdtPrice,
-    twoFactorVerified: true,
+    twoFactorVerified,
   });
 
   return {

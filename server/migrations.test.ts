@@ -278,6 +278,7 @@ test('Phase 1 (006): passes structural SQL validation, ordering after 005, and s
     '008_closed_account_integrity_hardening.sql',
     '009_manual_crypto_purchases.sql',
     '010_simplified_platform_upgrade.sql',
+    '011_email_verification_and_auth_security.sql',
   ]);
 
   for (const fn of [
@@ -701,4 +702,30 @@ test('Simplified Platform Upgrade (010) [STATIC SQL]: validates conversions, mar
   );
 });
 
+test('Email Verification & Auth Security (011) [STATIC SQL]: validates auth_email_challenges RLS, TOTP columns, secretless TOTP repair, and close_customer_account search_path', async () => {
+  const m011 = await readMigration('011_email_verification_and_auth_security.sql');
+  assert.ok(m011.trim().length > 0, '011_email_verification_and_auth_security.sql must not be empty');
+  checkBalancedDelimiters(m011);
 
+  assert.match(m011, /ADD COLUMN IF NOT EXISTS totp_pending_secret_encrypted TEXT/i);
+  assert.match(m011, /ADD COLUMN IF NOT EXISTS totp_last_used_step BIGINT/i);
+  assert.match(
+    m011,
+    /UPDATE public\.profiles\s+SET totp_enabled = FALSE/i
+  );
+  assert.match(
+    m011,
+    /REVOKE ALL \(totp_pending_secret_encrypted, totp_last_used_step\)\s+ON TABLE public\.profiles\s+FROM anon, authenticated;/i
+  );
+  assert.match(m011, /CREATE TABLE IF NOT EXISTS public\.auth_email_challenges/i);
+  assert.match(m011, /ALTER TABLE public\.auth_email_challenges ENABLE ROW LEVEL SECURITY;/i);
+  assert.match(m011, /REVOKE ALL ON TABLE public\.auth_email_challenges FROM PUBLIC, anon, authenticated;/i);
+  assert.match(
+    m011,
+    /CREATE OR REPLACE FUNCTION public\.close_customer_account\(\s*p_user_id UUID,\s*p_anonymize_pii BOOLEAN DEFAULT FALSE\s*\)[\s\S]*?SET search_path = public/i
+  );
+  assert.match(
+    m011,
+    /REVOKE ALL ON FUNCTION public\.close_customer_account\(UUID, BOOLEAN\) FROM PUBLIC, anon, authenticated;/i
+  );
+});

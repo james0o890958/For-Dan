@@ -190,7 +190,7 @@ test('Public API, error responses, and Set-Cookie auth responses always send pri
             refresh_token: 'login-refresh-jwt',
             expires_in: 3600,
           },
-          user: { id: userId },
+          user: { id: userId, email_confirmed_at: '2026-01-01T00:00:00.000Z' },
         },
         error: null,
       }),

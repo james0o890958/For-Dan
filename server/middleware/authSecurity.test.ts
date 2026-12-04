@@ -937,7 +937,10 @@ test('L-5: inactive account login revokes temporary Supabase session, sets no co
               refresh_token: `temp-${status}-refresh`,
               expires_in: 3600,
             },
-            user: { id: '77777777-7777-4777-8777-777777777777' },
+            user: {
+              id: '77777777-7777-4777-8777-777777777777',
+              email_confirmed_at: '2026-01-01T00:00:00.000Z',
+            },
           },
           error: null,
         }),
@@ -1029,7 +1032,10 @@ test('L-5: inactive account login revokes temporary Supabase session, sets no co
             refresh_token: 'temp-verify-pw-refresh',
             expires_in: 3600,
           },
-          user: { id: activeUserId },
+          user: {
+            id: activeUserId,
+            email_confirmed_at: '2026-01-01T00:00:00.000Z',
+          },
         },
         error: null,
       }),
@@ -1169,22 +1175,30 @@ test('Registration SQL regression (42P08): POST /api/auth/register explicitly ca
     rateLimits: { registerMax: 20 },
     authService: {
       isBackendReady: () => true,
-      createAuthUser: async ({ email, user_metadata }) => {
+      generateLink: async ({ email, options: linkOptions }) => {
         const id = `aaaaaaaa-aaaa-4aaa-8aaa-${String(nextSeq).padStart(12, '0')}`;
         nextSeq += 1;
         createdUsers.push(id);
+        const meta = (linkOptions?.data ?? {}) as Record<string, unknown>;
         profilesSnapshotMap.set(
           id,
           makeProfile({
             id,
             email,
-            full_name: String(user_metadata.full_name ?? 'New User'),
-            phone: typeof user_metadata.phone === 'string' ? user_metadata.phone : null,
-            preferred_language: String(user_metadata.preferred_language ?? 'English'),
+            full_name: String(meta.full_name ?? 'New User'),
+            phone: typeof meta.phone === 'string' ? meta.phone : null,
+            preferred_language: String(meta.preferred_language ?? 'English'),
           })
         );
-        return { data: { user: { id } }, error: null };
+        return {
+          data: {
+            properties: { email_otp: '654321' },
+            user: { id, email, email_confirmed_at: null },
+          },
+          error: null,
+        };
       },
+      sendEmail: async () => ({ ok: true, id: 'email-reg-1' }),
       deleteAuthUser: async () => ({}),
       signInWithPassword: async ({ email }) => ({
         data: {
@@ -1193,7 +1207,10 @@ test('Registration SQL regression (42P08): POST /api/auth/register explicitly ca
             refresh_token: `refresh-${email}`,
             expires_in: 3600,
           },
-          user: { id: createdUsers[createdUsers.length - 1] },
+          user: {
+            id: createdUsers[createdUsers.length - 1],
+            email_confirmed_at: '2026-01-01T00:00:00.000Z',
+          },
         },
         error: null,
       }),

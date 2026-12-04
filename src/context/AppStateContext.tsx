@@ -106,6 +106,18 @@ export interface ActionResult {
   message: string;
   code?: string;
   redirectUrl?: string;
+  requiresEmailVerification?: boolean;
+  email?: string;
+  resendCooldownSeconds?: number;
+  retryAfterSeconds?: number;
+  recoveryToken?: string;
+  expiresInSeconds?: number;
+}
+
+export interface TotpSetupPayload {
+  manualEntryKey: string;
+  otpauthUri: string;
+  qrCodeDataUrl: string;
 }
 
 interface AppStateContextValue {
@@ -128,8 +140,18 @@ interface AppStateContextValue {
   refreshAccountData: () => Promise<void>;
   login: (identifier: string, password: string) => Promise<ActionResult & { role?: AppRole }>;
   register: (input: RegisterInput) => Promise<ActionResult>;
+  verifyEmailCode: (
+    email: string,
+    code: string
+  ) => Promise<ActionResult & { role?: AppRole }>;
+  resendVerificationCode: (email: string) => Promise<ActionResult>;
   logout: () => Promise<void>;
   recoverPassword: (identifier: string) => Promise<ActionResult>;
+  verifyRecoveryCode: (identifier: string, code: string) => Promise<ActionResult>;
+  resetRecoveredPassword: (
+    recoveryToken: string,
+    newPassword: string
+  ) => Promise<ActionResult>;
   updatePassword: (currentPassword: string, newPassword: string) => Promise<ActionResult>;
 
   // Collections
@@ -188,7 +210,9 @@ interface AppStateContextValue {
 
   // Customer actions
   updateCustomerProfile: (updates: { fullName: string; phone?: string; preferredLanguage: string }) => Promise<ActionResult>;
-  toggleTwoFactor: (enabled: boolean) => Promise<ActionResult>;
+  setupTwoFactor: () => Promise<ActionResult & { setup?: TotpSetupPayload }>;
+  verifyTwoFactorSetup: (code: string) => Promise<ActionResult>;
+  disableTwoFactor: (currentPassword: string, code: string) => Promise<ActionResult>;
   submitKyc: (payload: {
     fullName: string;
     country: string;
@@ -948,6 +972,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return {
           ok: false,
           code: typeof json?.code === 'string' ? json.code : undefined,
+          requiresEmailVerification: Boolean(json?.requiresEmailVerification),
+          email: typeof json?.email === 'string' ? json.email : undefined,
           redirectUrl: safeRedirect ?? undefined,
           message: json?.message || 'Unable to sign in with the provided credentials.',
         };
@@ -992,10 +1018,23 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }),
       });
       const json = await res.json();
-      if (!res.ok || !json?.ok || !json?.data?.profile) {
+      if (!res.ok || !json?.ok) {
         return {
           ok: false,
+          code: typeof json?.code === 'string' ? json.code : undefined,
           message: json?.message || 'Unable to register account.',
+        };
+      }
+      if (json?.requiresEmailVerification || !json?.data?.profile) {
+        return {
+          ok: true,
+          requiresEmailVerification: true,
+          email: typeof json?.email === 'string' ? json.email : email,
+          resendCooldownSeconds:
+            typeof json?.resendCooldownSeconds === 'number' ? json.resendCooldownSeconds : 60,
+          message:
+            json?.message ||
+            'Account created. Enter the 6-digit verification code sent to your email address.',
         };
       }
       hydrateAuthenticatedSnapshot(json.data);
@@ -1007,6 +1046,85 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return {
         ok: false,
         message: 'Registration service is unreachable.',
+      };
+    }
+  };
+
+  const verifyEmailCode = async (
+    email: string,
+    code: string
+  ): Promise<ActionResult & { role?: AppRole }> => {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = code.trim();
+    if (!cleanEmail || !cleanEmail.includes('@') || !/^\d{6}$/.test(cleanCode)) {
+      return {
+        ok: false,
+        message: 'Enter a valid email address and 6-digit verification code.',
+      };
+    }
+
+    try {
+      const res = await fetch('/api/auth/verify-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        cache: 'no-store',
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.ok || !json?.data?.profile) {
+        const safeRedirect =
+          typeof json?.redirectUrl === 'string'
+            ? resolveTrustedRedirectUrl(json.redirectUrl, getFrontendHostConfig().adminOrigin)
+            : null;
+        return {
+          ok: false,
+          code: typeof json?.code === 'string' ? json.code : undefined,
+          redirectUrl: safeRedirect ?? undefined,
+          message: json?.message || 'Unable to verify email code.',
+        };
+      }
+      hydrateAuthenticatedSnapshot(json.data);
+      return {
+        ok: true,
+        message: json.message || 'Email verified and signed in successfully.',
+        role: json.data.role,
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Email verification service is unreachable.',
+      };
+    }
+  };
+
+  const resendVerificationCode = async (email: string): Promise<ActionResult> => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return { ok: false, message: 'Enter a valid email address.' };
+    }
+    try {
+      const res = await fetch('/api/auth/resend-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        cache: 'no-store',
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+      const json = await res.json();
+      return {
+        ok: Boolean(res.ok && json?.ok),
+        code: typeof json?.code === 'string' ? json.code : undefined,
+        resendCooldownSeconds:
+          typeof json?.resendCooldownSeconds === 'number' ? json.resendCooldownSeconds : undefined,
+        retryAfterSeconds:
+          typeof json?.retryAfterSeconds === 'number' ? json.retryAfterSeconds : undefined,
+        message: json?.message || 'Unable to resend verification code.',
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Verification resend service is unreachable.',
       };
     }
   };
@@ -1064,6 +1182,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const json = await res.json();
       return {
         ok: Boolean(res.ok && json?.ok),
+        code: typeof json?.code === 'string' ? json.code : undefined,
+        resendCooldownSeconds:
+          typeof json?.resendCooldownSeconds === 'number' ? json.resendCooldownSeconds : 60,
         message:
           json?.message ||
           'Unable to process password recovery request.',
@@ -1072,6 +1193,71 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return {
         ok: false,
         message: 'Password recovery service is unreachable.',
+      };
+    }
+  };
+
+  const verifyRecoveryCode = async (
+    identifier: string,
+    code: string
+  ): Promise<ActionResult> => {
+    if (!identifier.trim() || !/^\d{6}$/.test(code.trim())) {
+      return {
+        ok: false,
+        message: 'Enter your account identifier and the 6-digit recovery code.',
+      };
+    }
+    try {
+      const res = await fetch('/api/auth/recover/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({ identifier: identifier.trim(), code: code.trim() }),
+      });
+      const json = await res.json();
+      return {
+        ok: Boolean(res.ok && json?.ok),
+        code: typeof json?.code === 'string' ? json.code : undefined,
+        recoveryToken: typeof json?.recoveryToken === 'string' ? json.recoveryToken : undefined,
+        expiresInSeconds:
+          typeof json?.expiresInSeconds === 'number' ? json.expiresInSeconds : undefined,
+        message: json?.message || 'Invalid or expired password recovery code.',
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Password recovery verification service is unreachable.',
+      };
+    }
+  };
+
+  const resetRecoveredPassword = async (
+    recoveryToken: string,
+    newPassword: string
+  ): Promise<ActionResult> => {
+    if (!recoveryToken.trim() || newPassword.length < 8) {
+      return {
+        ok: false,
+        message: 'Valid recovery verification and a new password (min 8 characters) are required.',
+      };
+    }
+    try {
+      const res = await fetch('/api/auth/recover/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({ recoveryToken: recoveryToken.trim(), newPassword }),
+      });
+      const json = await res.json();
+      return {
+        ok: Boolean(res.ok && json?.ok),
+        code: typeof json?.code === 'string' ? json.code : undefined,
+        message: json?.message || 'Unable to reset password.',
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Password reset service is unreachable.',
       };
     }
   };
@@ -1242,29 +1428,72 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { ok: true, message: 'Profile details updated.' };
   };
 
-  const toggleTwoFactor = async (enabled: boolean): Promise<ActionResult> => {
+  const setupTwoFactor = async (): Promise<ActionResult & { setup?: TotpSetupPayload }> => {
     if (!currentProfile) return { ok: false, message: 'Authentication required.' };
-
-    if (backendMode) {
-      const apiRes = await exchangeApi.setTwoFactorEnabled(enabled);
-      if (!apiRes.ok) {
-        return { ok: false, message: apiRes.message };
-      }
-      await refreshAccountData();
+    if (!backendMode) {
       return {
-        ok: true,
-        message: apiRes.message || (enabled ? 'Two-Factor Authentication enabled.' : 'Two-Factor Authentication disabled.'),
+        ok: false,
+        message: 'Sign in with a live backend account to configure an authenticator app.',
       };
     }
-
-    setProfiles((prev) =>
-      prev.map((p) => (p.id === currentProfile.id ? { ...p, twoFactorEnabled: enabled } : p))
-    );
+    const apiRes = await exchangeApi.setupTwoFactor();
+    if (!apiRes.ok || !apiRes.data) {
+      return { ok: false, code: apiRes.code, message: apiRes.message };
+    }
     return {
       ok: true,
-      message: enabled
-        ? 'Two-Factor Authentication (2FA) enabled for withdrawals and security actions.'
-        : 'Two-Factor Authentication disabled.',
+      message: apiRes.message,
+      setup: apiRes.data,
+    };
+  };
+
+  const verifyTwoFactorSetup = async (code: string): Promise<ActionResult> => {
+    if (!currentProfile) return { ok: false, message: 'Authentication required.' };
+    if (!/^\d{6}$/.test(code.trim())) {
+      return { ok: false, message: 'Enter a valid 6-digit authenticator verification code.' };
+    }
+    if (!backendMode) {
+      return {
+        ok: false,
+        message: 'Sign in with a live backend account to verify your authenticator app.',
+      };
+    }
+    const apiRes = await exchangeApi.verifyTwoFactorSetup(code.trim());
+    if (!apiRes.ok) {
+      return { ok: false, code: apiRes.code, message: apiRes.message };
+    }
+    await refreshAccountData();
+    return {
+      ok: true,
+      message: apiRes.message || 'Authenticator app two-factor authentication enabled.',
+    };
+  };
+
+  const disableTwoFactor = async (
+    currentPassword: string,
+    code: string
+  ): Promise<ActionResult> => {
+    if (!currentProfile) return { ok: false, message: 'Authentication required.' };
+    if (!currentPassword || !/^\d{6}$/.test(code.trim())) {
+      return {
+        ok: false,
+        message: 'Current password and a valid 6-digit authenticator code are required.',
+      };
+    }
+    if (!backendMode) {
+      return {
+        ok: false,
+        message: 'Sign in with a live backend account to manage authenticator settings.',
+      };
+    }
+    const apiRes = await exchangeApi.disableTwoFactor(currentPassword, code.trim());
+    if (!apiRes.ok) {
+      return { ok: false, code: apiRes.code, message: apiRes.message };
+    }
+    await refreshAccountData();
+    return {
+      ok: true,
+      message: apiRes.message || 'Authenticator app two-factor authentication disabled.',
     };
   };
 
@@ -1556,10 +1785,11 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         memoOrTag: input.memoOrTag,
         grossAmount: input.grossAmount,
         twoFactorCode: input.twoFactorCode,
+        currentPassword: input.currentPassword,
         idempotencyKey: exchangeService.generateId('wd'),
       });
       if (!apiRes.ok || !apiRes.data) {
-        return { ok: false, message: apiRes.message };
+        return { ok: false, code: apiRes.code, message: apiRes.message };
       }
       await refreshAccountData();
       return {
@@ -1581,6 +1811,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       kycStatus: currentProfile.kycStatus,
       twoFactorEnabled: currentProfile.twoFactorEnabled,
       twoFactorCode: input.twoFactorCode,
+      currentPassword: input.currentPassword,
       network: net,
       destinationAddress: input.destinationAddress,
       memoOrTag: input.memoOrTag,
@@ -1610,7 +1841,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       networkFee: quote.networkFee,
       platformFee: quote.platformFee,
       netAmount: quote.netReceived,
-      twoFactorVerified: true,
+      twoFactorVerified: Boolean(currentProfile.twoFactorEnabled),
       riskLevel: quote.riskLevel,
       kytStatus: 'pending',
       requiredApprovals: quote.requiredApprovals,
@@ -3347,8 +3578,12 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     refreshAccountData,
     login,
     register,
+    verifyEmailCode,
+    resendVerificationCode,
     logout,
     recoverPassword,
+    verifyRecoveryCode,
+    resetRecoveredPassword,
     updatePassword,
     profiles,
     customerProfiles,
@@ -3401,7 +3636,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     currentUserNotifications,
     unreadNotificationsCount,
     updateCustomerProfile,
-    toggleTwoFactor,
+    setupTwoFactor,
+    verifyTwoFactorSetup,
+    disableTwoFactor,
     submitKyc,
     requestDepositAddress,
     submitDeposit,

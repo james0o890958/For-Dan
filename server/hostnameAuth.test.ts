@@ -149,7 +149,7 @@ test('Hostname enforcement: login, register, host-only cookies, /api/admin guard
               refresh_token: `refresh-${found.role}`,
               expires_in: 3600,
             },
-            user: { id: found.id },
+            user: { id: found.id, email_confirmed_at: '2026-01-01T00:00:00.000Z' },
           },
           error: null,
         };

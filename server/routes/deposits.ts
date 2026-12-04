@@ -4,6 +4,11 @@ import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
 import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
+import {
+  sendDepositEmail,
+  sendTransactionalEmailBestEffort,
+  type EmailTransportFn,
+} from '../services/emailService';
 import type {
   AccountStatus,
   AdminAuditLog,
@@ -265,6 +270,7 @@ function mapAuditLogRow(row: Record<string, unknown>): AdminAuditLog {
 export interface DepositsRouterOptions {
   authMiddleware?: RequestHandler;
   pool?: Pool;
+  sendEmailFn?: EmailTransportFn;
 }
 
 export function createDepositsRouter(options?: DepositsRouterOptions): Router {
@@ -492,8 +498,10 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
 
           const profileRes = await client.query<{
             account_status: AccountStatus;
+            email: string;
+            full_name: string;
           }>(
-            `SELECT account_status
+            `SELECT account_status, email, full_name
              FROM public.profiles
              WHERE id = $1
              FOR KEY SHARE`,
@@ -635,7 +643,12 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             ]
           );
 
-          return { status: 201, data: created } as const;
+          return {
+            status: 201,
+            data: created,
+            recipientEmail: profile.email || actor.email,
+            recipientName: profile.full_name || actor.fullName,
+          } as const;
         });
 
         if ('code' in outcome) {
@@ -645,6 +658,22 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             message: outcome.message,
           });
           return;
+        }
+
+        if (outcome.recipientEmail) {
+          void sendTransactionalEmailBestEffort('deposit_submitted', () =>
+            sendDepositEmail(
+              {
+                to: outcome.recipientEmail,
+                fullName: outcome.recipientName,
+                assetSymbol: outcome.data.assetSymbol,
+                amount: outcome.data.amount,
+                txHash: outcome.data.txHash,
+                status: 'submitted',
+              },
+              options?.sendEmailFn
+            )
+          );
         }
 
         res.status(201).json({ ok: true, data: outcome.data });
@@ -1077,8 +1106,10 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           const profileRes = await client.query<{
             account_status: AccountStatus;
             public_user_id: string;
+            email: string;
+            full_name: string;
           }>(
-            `SELECT account_status, public_user_id
+            `SELECT account_status, public_user_id, email, full_name
              FROM public.profiles
              WHERE id = $1
              FOR KEY SHARE`,
@@ -1141,7 +1172,14 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
               ]
             );
 
-            return { status: 200, data: rejected } as const;
+            return {
+              status: 200,
+              data: rejected,
+              emailStatus: 'rejected' as const,
+              emailReason: noteToSave,
+              recipientEmail: customer?.email ?? null,
+              recipientName: customer?.full_name ?? null,
+            } as const;
           }
 
           // Approval & Atomic Ledger Credit
@@ -1318,12 +1356,36 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             ]
           );
 
-          return { status: 200, data: credited } as const;
+          return {
+            status: 200,
+            data: credited,
+            emailStatus: 'credited' as const,
+            emailReason: null,
+            recipientEmail: customer?.email ?? null,
+            recipientName: customer?.full_name ?? null,
+          } as const;
         });
 
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
+        }
+
+        if (outcome.recipientEmail) {
+          void sendTransactionalEmailBestEffort(`deposit_${outcome.emailStatus}`, () =>
+            sendDepositEmail(
+              {
+                to: outcome.recipientEmail!,
+                fullName: outcome.recipientName,
+                assetSymbol: outcome.data.assetSymbol,
+                amount: outcome.data.amount,
+                txHash: outcome.data.txHash,
+                status: outcome.emailStatus,
+                reason: outcome.emailReason,
+              },
+              options?.sendEmailFn
+            )
+          );
         }
 
         res.json({ ok: true, data: outcome.data });

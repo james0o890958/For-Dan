@@ -27,19 +27,35 @@ import { normalizePhoneNumber, parseLoginIdentifier } from '../services/phone';
 import { extractServerConnectionContext } from '../services/connectionContext';
 import { captureAndRecordAuthSecurityEvent } from '../services/securityEvents';
 import {
+  sendLoginSecurityAlertEmail,
+  sendPasswordChangedAlertEmail,
+  sendPasswordRecoveryCodeEmail,
+  sendTransactionalEmailBestEffort,
+  sendVerificationCodeEmail,
+  type EmailTransportFn,
+} from '../services/emailService';
+import {
   generateCandidateReferralCode,
   normalizeReferralCodeInput,
   processRegistrationReferral,
 } from './referrals';
 import type { AccountStatus, AppRole, KycStatus } from '../../src/types/domain';
 
+const DEFAULT_CHALLENGE_TTL_SECONDS = 15 * 60;
+const DEFAULT_RESEND_COOLDOWN_SECONDS = 60;
+const DEFAULT_MAX_VERIFY_ATTEMPTS = 5;
+const DEFAULT_RECOVERY_TOKEN_TTL_SECONDS = 10 * 60;
+
 function generateCandidatePublicUserId(): string {
   const randomDigits = Math.floor(100000000 + Math.random() * 899999999);
   return String(randomDigits);
 }
 
-async function fetchAccountSnapshot(userId: string) {
-  const profileRes = await dbQuery<{
+async function fetchAccountSnapshot(
+  userId: string,
+  queryFn: typeof dbQuery = dbQuery
+) {
+  const profileRes = await queryFn<{
     id: string;
     public_user_id: string;
     email: string;
@@ -71,7 +87,7 @@ async function fetchAccountSnapshot(userId: string) {
     [userId]
   );
 
-  const roleRes = await dbQuery<{
+  const roleRes = await queryFn<{
     id: string;
     user_id: string;
     role: AppRole;
@@ -99,7 +115,7 @@ async function fetchAccountSnapshot(userId: string) {
     [userId]
   );
 
-  const balanceRes = await dbQuery<{
+  const balanceRes = await queryFn<{
     id: string;
     user_id: string;
     asset_symbol: string;
@@ -185,13 +201,31 @@ export interface AuthRouteServiceOverrides {
   isBackendReady?: () => boolean;
   lookupEmailByPublicUserId?: (publicUserId: string) => Promise<string | null>;
   lookupEmailByPhone?: (phone: string) => Promise<string | null>;
-  createAuthUser?: (params: {
+  generateLink?: (params: {
+    type: 'signup' | 'magiclink' | 'recovery';
     email: string;
-    password: string;
-    email_confirm: boolean;
-    user_metadata: Record<string, unknown>;
+    password?: string;
+    options?: { data?: Record<string, unknown> };
   }) => Promise<{
-    data: { user: { id: string } | null };
+    data: {
+      properties: { email_otp?: string | null } | null;
+      user: { id: string; email?: string | null; email_confirmed_at?: string | null } | null;
+    };
+    error: { message?: string } | null;
+  }>;
+  verifyOtp?: (params: {
+    email: string;
+    token: string;
+    type: 'email' | 'recovery';
+  }) => Promise<{
+    data: {
+      session: AuthSessionTokens | null;
+      user: { id: string; email?: string | null; email_confirmed_at?: string | null } | null;
+    };
+    error: { message?: string } | null;
+  }>;
+  getAuthUserById?: (userId: string) => Promise<{
+    data: { user: { id: string; email?: string | null; email_confirmed_at?: string | null } | null };
     error: { message?: string } | null;
   }>;
   deleteAuthUser?: (userId: string) => Promise<unknown>;
@@ -201,7 +235,7 @@ export interface AuthRouteServiceOverrides {
   }) => Promise<{
     data: {
       session: AuthSessionTokens | null;
-      user: { id: string } | null;
+      user: { id: string; email?: string | null; email_confirmed_at?: string | null } | null;
     };
     error: { message?: string } | null;
   }>;
@@ -217,6 +251,11 @@ export interface AuthRouteServiceOverrides {
     userId: string | null;
     identifierAttempted?: string | null;
   }) => Promise<unknown>;
+  sendEmail?: EmailTransportFn;
+  resendCooldownSeconds?: number;
+  challengeTtlSeconds?: number;
+  maxVerifyAttempts?: number;
+  recoveryTokenTtlSeconds?: number;
 }
 
 export interface AuthRouterOptions {
@@ -226,7 +265,11 @@ export interface AuthRouterOptions {
     maxBuckets?: number;
     loginMax?: number;
     registerMax?: number;
+    verifyEmailMax?: number;
+    resendVerificationMax?: number;
     recoverMax?: number;
+    recoverVerifyMax?: number;
+    recoverResetMax?: number;
     updatePasswordMax?: number;
     now?: () => number;
   };
@@ -248,8 +291,12 @@ export interface AuthRouterWithLimiters {
   router: Router;
   limiters: {
     register: RateLimiterInstance;
+    verifyEmail: RateLimiterInstance;
+    resendVerification: RateLimiterInstance;
     login: RateLimiterInstance;
     recover: RateLimiterInstance;
+    recoverVerify: RateLimiterInstance;
+    recoverReset: RateLimiterInstance;
     updatePassword: RateLimiterInstance;
   };
 }
@@ -261,6 +308,16 @@ export function createAuthRouterWithLimiters(
   const windowMs = options?.rateLimits?.windowMs ?? 15 * 60 * 1000;
   const maxBuckets = options?.rateLimits?.maxBuckets;
   const now = options?.rateLimits?.now;
+  const getNowMs = () => (now ? now() : Date.now());
+  const resendCooldownSeconds =
+    options?.authService?.resendCooldownSeconds ?? DEFAULT_RESEND_COOLDOWN_SECONDS;
+  const challengeTtlSeconds =
+    options?.authService?.challengeTtlSeconds ?? DEFAULT_CHALLENGE_TTL_SECONDS;
+  const maxVerifyAttempts =
+    options?.authService?.maxVerifyAttempts ?? DEFAULT_MAX_VERIFY_ATTEMPTS;
+  const recoveryTokenTtlSeconds =
+    options?.authService?.recoveryTokenTtlSeconds ?? DEFAULT_RECOVERY_TOKEN_TTL_SECONDS;
+  const emailTransport = options?.authService?.sendEmail;
 
   const ensureBackendReady: RequestHandler = options?.authService?.isBackendReady
     ? (_req, res, next) => {
@@ -283,7 +340,6 @@ export function createAuthRouterWithLimiters(
 
   const recordSecurityEvent =
     options?.authService?.recordSecurityEvent ?? captureAndRecordAuthSecurityEvent;
-  const loadAccountSnapshot = options?.authService?.fetchAccountSnapshot ?? fetchAccountSnapshot;
 
   async function queryDb<T extends QueryResultRow = QueryResultRow>(
     text: string,
@@ -294,6 +350,10 @@ export function createAuthRouterWithLimiters(
     }
     return dbQuery<T>(text, params);
   }
+
+  const loadAccountSnapshot =
+    options?.authService?.fetchAccountSnapshot ??
+    ((userId: string) => fetchAccountSnapshot(userId, queryDb as typeof dbQuery));
 
   async function runInTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     if (!options?.pool) {
@@ -325,6 +385,22 @@ export function createAuthRouterWithLimiters(
     now,
   });
 
+  const verifyEmailLimiter = createRateLimiter({
+    keyPrefix: 'auth:verify-email',
+    windowMs,
+    maxBuckets,
+    maxRequests: options?.rateLimits?.verifyEmailMax ?? 15,
+    now,
+  });
+
+  const resendVerificationLimiter = createRateLimiter({
+    keyPrefix: 'auth:resend-verification',
+    windowMs,
+    maxBuckets,
+    maxRequests: options?.rateLimits?.resendVerificationMax ?? 5,
+    now,
+  });
+
   const loginLimiter = createRateLimiter({
     keyPrefix: 'auth:login',
     windowMs,
@@ -343,6 +419,23 @@ export function createAuthRouterWithLimiters(
     now,
   });
 
+  const recoverVerifyLimiter = createRateLimiter({
+    keyPrefix: 'auth:recover-verify',
+    windowMs,
+    maxBuckets,
+    maxRequests: options?.rateLimits?.recoverVerifyMax ?? 15,
+    extractKeys: extractNormalizedIdentifierKey,
+    now,
+  });
+
+  const recoverResetLimiter = createRateLimiter({
+    keyPrefix: 'auth:recover-reset',
+    windowMs,
+    maxBuckets,
+    maxRequests: options?.rateLimits?.recoverResetMax ?? 10,
+    now,
+  });
+
   const updatePasswordLimiter = createRateLimiter({
     keyPrefix: 'auth:update-password',
     windowMs,
@@ -355,6 +448,184 @@ export function createAuthRouterWithLimiters(
     },
     now,
   });
+
+  const getGenerateLinkFn = () =>
+    options?.authService?.generateLink ??
+    ((params: {
+      type: 'signup' | 'magiclink' | 'recovery';
+      email: string;
+      password?: string;
+      options?: { data?: Record<string, unknown> };
+    }) => {
+      const admin = getSupabaseAdminClient()!;
+      if (params.type === 'signup') {
+        return admin.auth.admin.generateLink({
+          type: 'signup',
+          email: params.email,
+          password: params.password ?? '',
+          options: params.options,
+        });
+      }
+      if (params.type === 'recovery') {
+        return admin.auth.admin.generateLink({
+          type: 'recovery',
+          email: params.email,
+        });
+      }
+      return admin.auth.admin.generateLink({
+        type: 'magiclink',
+        email: params.email,
+      });
+    });
+
+  const getVerifyOtpFn = () =>
+    options?.authService?.verifyOtp ??
+    ((params: { email: string; token: string; type: 'email' | 'recovery' }) =>
+      getSupabaseAuthClient()!.auth.verifyOtp({
+        email: params.email,
+        token: params.token,
+        type: params.type,
+      }));
+
+  const getAuthUserByIdFn = () =>
+    options?.authService?.getAuthUserById ??
+    ((userId: string) => getSupabaseAdminClient()!.auth.admin.getUserById(userId));
+
+  async function resolveProfileByIdentifier(cleanIdentifier: string): Promise<{
+    id: string;
+    email: string;
+    fullName: string | null;
+    accountStatus: AccountStatus;
+  } | null> {
+    const parsedIdentifier = parseLoginIdentifier(cleanIdentifier);
+    if (parsedIdentifier.kind === 'invalid') {
+      return null;
+    }
+
+    if (parsedIdentifier.kind === 'email') {
+      const lookup = await queryDb<{
+        id: string;
+        email: string;
+        full_name: string | null;
+        account_status: AccountStatus;
+      }>(
+        `
+        SELECT id, email, full_name, account_status
+        FROM public.profiles
+        WHERE LOWER(email) = LOWER($1) AND account_status <> 'closed'
+        LIMIT 1
+        `,
+        [parsedIdentifier.email]
+      );
+      const row = lookup.rows[0];
+      return row
+        ? {
+            id: row.id,
+            email: row.email.toLowerCase(),
+            fullName: row.full_name,
+            accountStatus: row.account_status,
+          }
+        : null;
+    }
+
+    if (parsedIdentifier.kind === 'public_user_id') {
+      if (options?.authService?.lookupEmailByPublicUserId) {
+        const email = await options.authService.lookupEmailByPublicUserId(
+          parsedIdentifier.publicUserId
+        );
+        if (!email) return null;
+        const prof = await queryDb<{
+          id: string;
+          email: string;
+          full_name: string | null;
+          account_status: AccountStatus;
+        }>(
+          `SELECT id, email, full_name, account_status FROM public.profiles WHERE LOWER(email) = LOWER($1) AND account_status <> 'closed' LIMIT 1`,
+          [email]
+        );
+        const row = prof.rows[0];
+        return row
+          ? {
+              id: row.id,
+              email: row.email.toLowerCase(),
+              fullName: row.full_name,
+              accountStatus: row.account_status,
+            }
+          : { id: 'mock-lookup-id', email: email.toLowerCase(), fullName: null, accountStatus: 'active' };
+      }
+
+      const lookup = await queryDb<{
+        id: string;
+        email: string;
+        full_name: string | null;
+        account_status: AccountStatus;
+      }>(
+        `
+        SELECT id, email, full_name, account_status
+        FROM public.profiles
+        WHERE public_user_id = $1 AND account_status <> 'closed'
+        LIMIT 1
+        `,
+        [parsedIdentifier.publicUserId]
+      );
+      const row = lookup.rows[0];
+      return row
+        ? {
+            id: row.id,
+            email: row.email.toLowerCase(),
+            fullName: row.full_name,
+            accountStatus: row.account_status,
+          }
+        : null;
+    }
+
+    if (options?.authService?.lookupEmailByPhone) {
+      const email = await options.authService.lookupEmailByPhone(parsedIdentifier.phone);
+      if (!email) return null;
+      const prof = await queryDb<{
+        id: string;
+        email: string;
+        full_name: string | null;
+        account_status: AccountStatus;
+      }>(
+        `SELECT id, email, full_name, account_status FROM public.profiles WHERE LOWER(email) = LOWER($1) AND account_status <> 'closed' LIMIT 1`,
+        [email]
+      );
+      const row = prof.rows[0];
+      return row
+        ? {
+            id: row.id,
+            email: row.email.toLowerCase(),
+            fullName: row.full_name,
+            accountStatus: row.account_status,
+          }
+        : { id: 'mock-lookup-id', email: email.toLowerCase(), fullName: null, accountStatus: 'active' };
+    }
+
+    const lookup = await queryDb<{
+      id: string;
+      email: string;
+      full_name: string | null;
+      account_status: AccountStatus;
+    }>(
+      `
+      SELECT id, email, full_name, account_status
+      FROM public.profiles
+      WHERE phone = $1 AND phone IS NOT NULL AND account_status <> 'closed'
+      LIMIT 1
+      `,
+      [parsedIdentifier.phone]
+    );
+    const row = lookup.rows[0];
+    return row
+      ? {
+          id: row.id,
+          email: row.email.toLowerCase(),
+          fullName: row.full_name,
+          accountStatus: row.account_status,
+        }
+      : null;
+  }
 
   router.post(
     '/register',
@@ -407,21 +678,10 @@ export function createAuthRouterWithLimiters(
         return;
       }
 
-      const createAuthUserFn =
-        options?.authService?.createAuthUser ??
-        ((params: {
-          email: string;
-          password: string;
-          email_confirm: boolean;
-          user_metadata: Record<string, unknown>;
-        }) => getSupabaseAdminClient()!.auth.admin.createUser(params));
+      const generateLinkFn = getGenerateLinkFn();
       const deleteAuthUserFn =
         options?.authService?.deleteAuthUser ??
         ((userId: string) => getSupabaseAdminClient()!.auth.admin.deleteUser(userId));
-      const signInFn =
-        options?.authService?.signInWithPassword ??
-        ((params: { email: string; password: string }) =>
-          getSupabaseAuthClient()!.auth.signInWithPassword(params));
 
       const existing = await queryDb<{ id: string }>(
         'SELECT id FROM public.profiles WHERE LOWER(email) = LOWER($1) LIMIT 1',
@@ -472,20 +732,25 @@ export function createAuthRouterWithLimiters(
         inviterUserId = inviter.id;
       }
 
-      const createdAuth = await createAuthUserFn({
+      const createdLink = await generateLinkFn({
+        type: 'signup',
         email: cleanEmail,
         password,
-        email_confirm: true,
-        user_metadata: {
-          full_name: cleanName,
-          ...(normalizedPhone !== null ? { phone: normalizedPhone } : {}),
-          preferred_language: cleanLang,
+        options: {
+          data: {
+            full_name: cleanName,
+            ...(normalizedPhone !== null ? { phone: normalizedPhone } : {}),
+            preferred_language: cleanLang,
+          },
         },
       });
 
-      if (createdAuth.error || !createdAuth.data.user) {
-        const rawErrMsg = createdAuth.error?.message ?? 'Unknown auth registration error';
-        console.warn('Supabase Auth createUser failed:', rawErrMsg);
+      const emailOtp = createdLink.data?.properties?.email_otp ?? null;
+      const createdUser = createdLink.data?.user ?? null;
+
+      if (createdLink.error || !createdUser) {
+        const rawErrMsg = createdLink.error?.message ?? 'Unknown auth registration error';
+        console.warn('Supabase Auth signup generateLink failed:', rawErrMsg);
         const isAlreadyRegistered = rawErrMsg.toLowerCase().includes('already');
         res.status(isAlreadyRegistered ? 409 : 400).json({
           ok: false,
@@ -497,7 +762,21 @@ export function createAuthRouterWithLimiters(
         return;
       }
 
-      const authUserId = createdAuth.data.user.id;
+      const authUserId = createdUser.id;
+      if (!emailOtp || !/^\d{6}$/.test(emailOtp)) {
+        try {
+          await deleteAuthUserFn(authUserId);
+        } catch {
+          // Best-effort rollback
+        }
+        res.status(502).json({
+          ok: false,
+          code: 'VERIFICATION_CODE_UNAVAILABLE',
+          message: 'Unable to issue an email verification code right now. Please try again later.',
+        });
+        return;
+      }
+
       if (inviterUserId && inviterUserId === authUserId) {
         try {
           await deleteAuthUserFn(authUserId);
@@ -512,6 +791,9 @@ export function createAuthRouterWithLimiters(
         return;
       }
 
+      const nowMs = getNowMs();
+      const sentAtIso = new Date(nowMs).toISOString();
+      const expiresAtIso = new Date(nowMs + challengeTtlSeconds * 1000).toISOString();
       const connectionContext = extractServerConnectionContext(req);
       const registrationIp = connectionContext.ipInfo.ip ?? null;
 
@@ -597,6 +879,16 @@ export function createAuthRouterWithLimiters(
               registrationIp,
             });
           }
+
+          await client.query(
+            `
+            INSERT INTO public.auth_email_challenges (
+              user_id, email, challenge_type, attempt_count, max_attempts, resend_count, last_sent_at, expires_at
+            )
+            VALUES ($1, $2, 'signup_verification', 0, $3, 1, $4::timestamptz, $5::timestamptz)
+            `,
+            [authUserId, cleanEmail, maxVerifyAttempts, sentAtIso, expiresAtIso]
+          );
         });
       } catch (dbErr) {
         try {
@@ -628,16 +920,38 @@ export function createAuthRouterWithLimiters(
         return;
       }
 
-      const signIn = await signInFn({
-        email: cleanEmail,
-        password,
-      });
+      const emailDelivery = await sendVerificationCodeEmail(
+        {
+          to: cleanEmail,
+          fullName: cleanName,
+          code: emailOtp,
+          expiresMinutes: Math.max(1, Math.round(challengeTtlSeconds / 60)),
+        },
+        emailTransport
+      );
 
-      if (signIn.data.session) {
-        setAuthCookies(req, res, signIn.data.session);
+      if (!emailDelivery.ok) {
+        // Attempt rollback when no immutable referral link prevents deletion; always fail safely without cookies
+        if (!inviterUserId) {
+          try {
+            await queryDb('DELETE FROM public.auth_email_challenges WHERE user_id = $1', [authUserId]);
+          } catch {
+            // ignore
+          }
+          try {
+            await deleteAuthUserFn(authUserId);
+          } catch {
+            // ignore
+          }
+        }
+        res.status(502).json({
+          ok: false,
+          code: 'EMAIL_DELIVERY_FAILED',
+          message:
+            'Unable to deliver your verification email right now. Please try again shortly.',
+        });
+        return;
       }
-
-      const snapshot = await loadAccountSnapshot(authUserId);
 
       await recordSecurityEvent({
         req,
@@ -646,10 +960,376 @@ export function createAuthRouterWithLimiters(
         identifierAttempted: cleanEmail,
       });
 
+      clearAuthCookies(req, res);
       res.status(201).json({
         ok: true,
-        message: `Account created with User ID ${snapshot?.profile.publicUserId ?? ''}. Starting balances are 0.00.`,
+        requiresEmailVerification: true,
+        email: cleanEmail,
+        resendCooldownSeconds,
+        message:
+          'Account created. Enter the 6-digit verification code sent to your email address to activate your session.',
+        data: null,
+      });
+    })
+  );
+
+  router.post(
+    '/verify-email',
+    verifyEmailLimiter.middleware,
+    ensureBackendReady,
+    asyncHandler(async (req, res) => {
+      const { email, code } = req.body ?? {};
+      const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      const cleanCode = typeof code === 'string' ? code.trim() : '';
+
+      if (!cleanEmail || !cleanEmail.includes('@') || !/^\d{6}$/.test(cleanCode)) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'A valid email address and 6-digit verification code are required.',
+        });
+        return;
+      }
+
+      const nowMs = getNowMs();
+      const challengeRes = await queryDb<{
+        id: string;
+        user_id: string | null;
+        attempt_count: number;
+        max_attempts: number;
+        expires_at: string;
+        consumed_at: string | null;
+      }>(
+        `
+        SELECT id, user_id, attempt_count, max_attempts, expires_at::text AS expires_at, consumed_at::text AS consumed_at
+        FROM public.auth_email_challenges
+        WHERE LOWER(email) = LOWER($1)
+          AND challenge_type = 'signup_verification'
+        ORDER BY created_at DESC
+        LIMIT 1
+        `,
+        [cleanEmail]
+      );
+      const challenge = challengeRes.rows[0] ?? null;
+
+      if (challenge?.consumed_at) {
+        res.status(400).json({
+          ok: false,
+          code: 'CODE_ALREADY_USED',
+          message: 'This verification code has already been used. Request a new code or sign in.',
+        });
+        return;
+      }
+
+      if (challenge && challenge.attempt_count >= challenge.max_attempts) {
+        res.status(429).json({
+          ok: false,
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Maximum verification attempts reached. Request a new 6-digit verification code.',
+        });
+        return;
+      }
+
+      if (challenge && new Date(challenge.expires_at).getTime() <= nowMs) {
+        res.status(400).json({
+          ok: false,
+          code: 'CODE_EXPIRED',
+          message: 'This 6-digit verification code has expired. Request a new code.',
+        });
+        return;
+      }
+
+      const verifyOtpFn = getVerifyOtpFn();
+      const signOutFn =
+        options?.authService?.signOut ??
+        ((jwt: string, scope?: 'global' | 'local' | 'others') =>
+          getSupabaseAdminClient()!.auth.admin.signOut(jwt, scope));
+
+      const verified = await verifyOtpFn({
+        email: cleanEmail,
+        token: cleanCode,
+        type: 'email',
+      });
+
+      if (verified.error || !verified.data?.session || !verified.data?.user) {
+        const errMsg = (verified.error?.message ?? '').toLowerCase();
+        const isExpired = errMsg.includes('expired') && !errMsg.includes('invalid');
+        let nextAttempts = challenge?.attempt_count ?? 0;
+
+        if (challenge) {
+          const upd = await queryDb<{ attempt_count: number }>(
+            `
+            UPDATE public.auth_email_challenges
+            SET attempt_count = attempt_count + 1
+            WHERE id = $1 AND consumed_at IS NULL
+            RETURNING attempt_count
+            `,
+            [challenge.id]
+          );
+          nextAttempts = upd.rows[0]?.attempt_count ?? nextAttempts + 1;
+        }
+
+        if (challenge && nextAttempts >= challenge.max_attempts) {
+          res.status(429).json({
+            ok: false,
+            code: 'TOO_MANY_ATTEMPTS',
+            message: 'Maximum verification attempts reached. Request a new 6-digit verification code.',
+          });
+          return;
+        }
+
+        if (isExpired) {
+          res.status(400).json({
+            ok: false,
+            code: 'CODE_EXPIRED',
+            message: 'This 6-digit verification code has expired. Request a new code.',
+          });
+          return;
+        }
+
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_VERIFICATION_CODE',
+          message: 'Invalid 6-digit verification code. Please check your email and try again.',
+        });
+        return;
+      }
+
+      await queryDb(
+        `
+        UPDATE public.auth_email_challenges
+        SET consumed_at = $2::timestamptz
+        WHERE LOWER(email) = LOWER($1)
+          AND challenge_type = 'signup_verification'
+          AND consumed_at IS NULL
+        `,
+        [cleanEmail, new Date(nowMs).toISOString()]
+      );
+
+      const snapshot = await loadAccountSnapshot(verified.data.user.id);
+      if (!snapshot) {
+        clearAuthCookies(req, res);
+        try {
+          await signOutFn(verified.data.session.access_token, 'global');
+        } catch {
+          // Best-effort revocation
+        }
+        res.status(403).json({
+          ok: false,
+          code: 'PROFILE_NOT_FOUND',
+          message: 'Verified user does not have an initialized exchange profile.',
+        });
+        return;
+      }
+
+      if (snapshot.profile.accountStatus !== 'active') {
+        clearAuthCookies(req, res);
+        try {
+          await signOutFn(verified.data.session.access_token, 'global');
+        } catch {
+          // Best-effort revocation
+        }
+        res.status(403).json({
+          ok: false,
+          code: 'ACCOUNT_INACTIVE',
+          message: 'This account is not active and cannot be signed into. Contact platform administration.',
+        });
+        return;
+      }
+
+      const hostContext =
+        req.hostContext ?? resolveRequestHostContext(req, getHostDomainConfigFromEnv());
+
+      if (hostContext.mode === 'admin' && !isAdminRole(snapshot.role)) {
+        clearAuthCookies(req, res);
+        try {
+          await signOutFn(verified.data.session.access_token, 'local');
+        } catch {
+          // Best-effort cleanup
+        }
+        res.status(403).json({
+          ok: false,
+          code: 'ADMIN_ACCESS_REQUIRED',
+          message: 'Customer accounts cannot sign in on the administration portal.',
+        });
+        return;
+      }
+
+      if (hostContext.mode === 'main' && isAdminRole(snapshot.role)) {
+        clearAuthCookies(req, res);
+        try {
+          await signOutFn(verified.data.session.access_token, 'local');
+        } catch {
+          // Best-effort cleanup
+        }
+        res.status(403).json({
+          ok: false,
+          code: 'ADMIN_HOST_REDIRECT',
+          message: 'Administrator accounts must sign in on the admin domain.',
+          redirectUrl: `${hostContext.adminOrigin}/login`,
+        });
+        return;
+      }
+
+      await recordSecurityEvent({
+        req,
+        eventType: 'login_success',
+        userId: verified.data.user.id,
+        identifierAttempted: cleanEmail,
+      });
+
+      setAuthCookies(req, res, verified.data.session);
+
+      res.json({
+        ok: true,
+        message: 'Email verified and signed in successfully.',
         data: snapshot,
+      });
+    })
+  );
+
+  router.post(
+    '/resend-verification',
+    resendVerificationLimiter.middleware,
+    ensureBackendReady,
+    asyncHandler(async (req, res) => {
+      const { email } = req.body ?? {};
+      const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      if (!cleanEmail || !cleanEmail.includes('@')) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Enter a valid email address.',
+        });
+        return;
+      }
+
+      const genericOkMessage =
+        'If an unverified account matches that email address, a new 6-digit verification code has been sent.';
+
+      const profRes = await queryDb<{
+        id: string;
+        email: string;
+        full_name: string | null;
+        account_status: AccountStatus;
+      }>(
+        `
+        SELECT id, email, full_name, account_status
+        FROM public.profiles
+        WHERE LOWER(email) = LOWER($1)
+        LIMIT 1
+        `,
+        [cleanEmail]
+      );
+      const profile = profRes.rows[0];
+      if (!profile || profile.account_status !== 'active') {
+        res.json({ ok: true, resendCooldownSeconds, message: genericOkMessage });
+        return;
+      }
+
+      const authUserRes = await getAuthUserByIdFn()(profile.id);
+      if (authUserRes.error || !authUserRes.data?.user || authUserRes.data.user.email_confirmed_at) {
+        res.json({ ok: true, resendCooldownSeconds, message: genericOkMessage });
+        return;
+      }
+
+      const nowMs = getNowMs();
+      const latestChallengeRes = await queryDb<{
+        id: string;
+        last_sent_at: string;
+        resend_count: number;
+        consumed_at: string | null;
+      }>(
+        `
+        SELECT id, last_sent_at::text AS last_sent_at, resend_count, consumed_at::text AS consumed_at
+        FROM public.auth_email_challenges
+        WHERE user_id = $1 AND challenge_type = 'signup_verification'
+        ORDER BY created_at DESC
+        LIMIT 1
+        `,
+        [profile.id]
+      );
+      const latestChallenge = latestChallengeRes.rows[0];
+      if (latestChallenge && !latestChallenge.consumed_at) {
+        const elapsedSeconds = Math.floor(
+          (nowMs - new Date(latestChallenge.last_sent_at).getTime()) / 1000
+        );
+        if (elapsedSeconds >= 0 && elapsedSeconds < resendCooldownSeconds) {
+          const retryAfterSeconds = Math.max(1, resendCooldownSeconds - elapsedSeconds);
+          res.status(429).json({
+            ok: false,
+            code: 'RESEND_COOLDOWN',
+            retryAfterSeconds,
+            message: `Please wait ${retryAfterSeconds} seconds before requesting another verification code.`,
+          });
+          return;
+        }
+      }
+
+      const linkRes = await getGenerateLinkFn()({
+        type: 'magiclink',
+        email: profile.email,
+      });
+      const emailOtp = linkRes.data?.properties?.email_otp ?? null;
+      if (linkRes.error || !emailOtp || !/^\d{6}$/.test(emailOtp)) {
+        res.status(502).json({
+          ok: false,
+          code: 'EMAIL_DELIVERY_FAILED',
+          message: 'Unable to issue a new verification code right now. Please try again later.',
+        });
+        return;
+      }
+
+      const delivery = await sendVerificationCodeEmail(
+        {
+          to: profile.email,
+          fullName: profile.full_name,
+          code: emailOtp,
+          expiresMinutes: Math.max(1, Math.round(challengeTtlSeconds / 60)),
+        },
+        emailTransport
+      );
+
+      if (!delivery.ok) {
+        res.status(502).json({
+          ok: false,
+          code: 'EMAIL_DELIVERY_FAILED',
+          message: 'Unable to send verification email right now. Please try again later.',
+        });
+        return;
+      }
+
+      const sentAtIso = new Date(nowMs).toISOString();
+      const expiresAtIso = new Date(nowMs + challengeTtlSeconds * 1000).toISOString();
+      await queryDb(
+        `
+        UPDATE public.auth_email_challenges
+        SET consumed_at = $2::timestamptz
+        WHERE user_id = $1 AND challenge_type = 'signup_verification' AND consumed_at IS NULL
+        `,
+        [profile.id, sentAtIso]
+      );
+      await queryDb(
+        `
+        INSERT INTO public.auth_email_challenges (
+          user_id, email, challenge_type, attempt_count, max_attempts, resend_count, last_sent_at, expires_at
+        )
+        VALUES ($1, $2, 'signup_verification', 0, $3, $4, $5::timestamptz, $6::timestamptz)
+        `,
+        [
+          profile.id,
+          profile.email.toLowerCase(),
+          maxVerifyAttempts,
+          (latestChallenge?.resend_count ?? 0) + 1,
+          sentAtIso,
+          expiresAtIso,
+        ]
+      );
+
+      res.json({
+        ok: true,
+        resendCooldownSeconds,
+        message: 'A new 6-digit verification code has been sent to your email address.',
       });
     })
   );
@@ -698,7 +1378,7 @@ export function createAuthRouterWithLimiters(
               parsedIdentifier.publicUserId
             );
           } else {
-            const lookup = await dbQuery<{ email: string }>(
+            const lookup = await queryDb<{ email: string }>(
               `
               SELECT email
               FROM public.profiles
@@ -712,7 +1392,7 @@ export function createAuthRouterWithLimiters(
         } else if (options?.authService?.lookupEmailByPhone) {
           lookedUpEmail = await options.authService.lookupEmailByPhone(parsedIdentifier.phone);
         } else {
-          const lookup = await dbQuery<{ email: string }>(
+          const lookup = await queryDb<{ email: string }>(
             `
             SELECT email
             FROM public.profiles
@@ -755,6 +1435,28 @@ export function createAuthRouterWithLimiters(
         password,
       });
 
+      if (signIn.error) {
+        const msgLower = (signIn.error.message ?? '').toLowerCase();
+        if (msgLower.includes('not confirmed')) {
+          clearAuthCookies(req, res);
+          await recordSecurityEvent({
+            req,
+            eventType: 'login_failure',
+            userId: null,
+            identifierAttempted: resolvedEmail,
+          });
+          res.status(403).json({
+            ok: false,
+            code: 'EMAIL_VERIFICATION_REQUIRED',
+            requiresEmailVerification: true,
+            email: resolvedEmail,
+            message:
+              'Email verification is required before signing in. Enter the 6-digit verification code sent to your email.',
+          });
+          return;
+        }
+      }
+
       if (signIn.error || !signIn.data.session || !signIn.data.user) {
         await recordSecurityEvent({
           req,
@@ -766,6 +1468,30 @@ export function createAuthRouterWithLimiters(
           ok: false,
           code: 'INVALID_CREDENTIALS',
           message: 'Invalid account credentials.',
+        });
+        return;
+      }
+
+      if (!signIn.data.user.email_confirmed_at) {
+        clearAuthCookies(req, res);
+        try {
+          await signOutFn(signIn.data.session.access_token, 'local');
+        } catch {
+          // Best-effort revocation of unconfirmed session
+        }
+        await recordSecurityEvent({
+          req,
+          eventType: 'login_failure',
+          userId: signIn.data.user.id,
+          identifierAttempted: resolvedEmail,
+        });
+        res.status(403).json({
+          ok: false,
+          code: 'EMAIL_VERIFICATION_REQUIRED',
+          requiresEmailVerification: true,
+          email: resolvedEmail,
+          message:
+            'Email verification is required before signing in. Enter the 6-digit verification code sent to your email.',
         });
         return;
       }
@@ -862,6 +1588,20 @@ export function createAuthRouterWithLimiters(
 
       setAuthCookies(req, res, signIn.data.session);
 
+      const conn = extractServerConnectionContext(req);
+      void sendTransactionalEmailBestEffort('login_security_alert', () =>
+        sendLoginSecurityAlertEmail(
+          {
+            to: snapshot.profile.email,
+            fullName: snapshot.profile.fullName,
+            ipAddress: conn.ipInfo.ip,
+            deviceLabel: conn.userAgentSummary,
+            timestampIso: new Date(getNowMs()).toISOString(),
+          },
+          emailTransport
+        )
+      );
+
       res.json({
         ok: true,
         message: 'Signed in successfully.',
@@ -909,67 +1649,350 @@ export function createAuthRouterWithLimiters(
         return;
       }
 
-      const parsedIdentifier = parseLoginIdentifier(cleanIdentifier);
-      let emailToRecover: string | null = null;
+      const profile = await resolveProfileByIdentifier(cleanIdentifier);
+      if (profile) {
+        const nowMs = getNowMs();
+        const latestRes = await queryDb<{
+          id: string;
+          last_sent_at: string;
+          resend_count: number;
+          consumed_at: string | null;
+        }>(
+          `
+          SELECT id, last_sent_at::text AS last_sent_at, resend_count, consumed_at::text AS consumed_at
+          FROM public.auth_email_challenges
+          WHERE LOWER(email) = LOWER($1) AND challenge_type = 'password_recovery'
+          ORDER BY created_at DESC
+          LIMIT 1
+          `,
+          [profile.email]
+        );
+        const latest = latestRes.rows[0];
+        const elapsedSeconds = latest
+          ? Math.floor((nowMs - new Date(latest.last_sent_at).getTime()) / 1000)
+          : resendCooldownSeconds;
+        const inCooldown = Boolean(
+          latest && !latest.consumed_at && elapsedSeconds >= 0 && elapsedSeconds < resendCooldownSeconds
+        );
 
-      if (parsedIdentifier.kind === 'email') {
-        const lookup = await dbQuery<{ email: string }>(
-          `
-          SELECT email
-          FROM public.profiles
-          WHERE LOWER(email) = LOWER($1) AND account_status <> 'closed'
-          LIMIT 1
-          `,
-          [parsedIdentifier.email]
-        );
-        emailToRecover = lookup.rows[0]?.email ?? null;
-      } else if (parsedIdentifier.kind === 'public_user_id') {
-        const lookup = await dbQuery<{ email: string }>(
-          `
-          SELECT email
-          FROM public.profiles
-          WHERE public_user_id = $1 AND account_status <> 'closed'
-          LIMIT 1
-          `,
-          [parsedIdentifier.publicUserId]
-        );
-        emailToRecover = lookup.rows[0]?.email ?? null;
-      } else if (parsedIdentifier.kind === 'phone') {
-        const lookup = await dbQuery<{ email: string }>(
-          `
-          SELECT email
-          FROM public.profiles
-          WHERE phone = $1 AND phone IS NOT NULL AND account_status <> 'closed'
-          LIMIT 1
-          `,
-          [parsedIdentifier.phone]
-        );
-        emailToRecover = lookup.rows[0]?.email ?? null;
+        if (!inCooldown) {
+          const linkRes = await getGenerateLinkFn()({
+            type: 'recovery',
+            email: profile.email,
+          });
+          const emailOtp = linkRes.data?.properties?.email_otp ?? null;
+          if (!linkRes.error && emailOtp && /^\d{6}$/.test(emailOtp)) {
+            const delivery = await sendPasswordRecoveryCodeEmail(
+              {
+                to: profile.email,
+                fullName: profile.fullName,
+                code: emailOtp,
+                expiresMinutes: Math.max(1, Math.round(challengeTtlSeconds / 60)),
+              },
+              emailTransport
+            );
+            if (delivery.ok) {
+              const sentAtIso = new Date(nowMs).toISOString();
+              const expiresAtIso = new Date(nowMs + challengeTtlSeconds * 1000).toISOString();
+              await queryDb(
+                `
+                UPDATE public.auth_email_challenges
+                SET consumed_at = $2::timestamptz
+                WHERE LOWER(email) = LOWER($1)
+                  AND challenge_type = 'password_recovery'
+                  AND consumed_at IS NULL
+                `,
+                [profile.email, sentAtIso]
+              );
+              await queryDb(
+                `
+                INSERT INTO public.auth_email_challenges (
+                  user_id, email, challenge_type, attempt_count, max_attempts, resend_count, last_sent_at, expires_at
+                )
+                VALUES ($1, $2, 'password_recovery', 0, $3, $4, $5::timestamptz, $6::timestamptz)
+                `,
+                [
+                  profile.id,
+                  profile.email,
+                  maxVerifyAttempts,
+                  (latest?.resend_count ?? 0) + 1,
+                  sentAtIso,
+                  expiresAtIso,
+                ]
+              );
+            }
+          }
+        }
       }
 
-      if (emailToRecover) {
-        const supabaseAuth = getSupabaseAuthClient()!;
-        const { appUrl } = getEnvConfig();
-        const hostContext =
-          req.hostContext ?? resolveRequestHostContext(req, getHostDomainConfigFromEnv());
-        const cleanRedirectBase = (
-          hostContext.mode === 'admin'
-            ? hostContext.adminOrigin
-            : hostContext.mode === 'main'
-              ? hostContext.mainOrigin
-              : appUrl
-        )?.replace(/\/+$/, '');
-        await supabaseAuth.auth.resetPasswordForEmail(
-          emailToRecover,
-          cleanRedirectBase ? { redirectTo: `${cleanRedirectBase}/login` } : undefined
-        );
-      }
-
-      // Non-enumerating response regardless of whether account matched
+      // Strictly non-enumerating response regardless of whether account matched or cooldown skipped
       res.json({
         ok: true,
+        resendCooldownSeconds,
         message:
-          'If an active account matches those details, a password recovery email has been dispatched via Supabase Auth.',
+          'If an active account matches those details, a 6-digit password recovery code has been sent to the registered email address.',
+      });
+    })
+  );
+
+  router.post(
+    '/recover/verify',
+    recoverVerifyLimiter.middleware,
+    ensureBackendReady,
+    asyncHandler(async (req, res) => {
+      const { identifier, code } = req.body ?? {};
+      const cleanIdentifier = typeof identifier === 'string' ? identifier.trim() : '';
+      const cleanCode = typeof code === 'string' ? code.trim() : '';
+
+      if (!cleanIdentifier || !/^\d{6}$/.test(cleanCode)) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Account identifier and a 6-digit recovery code are required.',
+        });
+        return;
+      }
+
+      const profile = await resolveProfileByIdentifier(cleanIdentifier);
+      if (!profile) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_RECOVERY_CODE',
+          message: 'Invalid or expired password recovery code.',
+        });
+        return;
+      }
+
+      const nowMs = getNowMs();
+      const challengeRes = await queryDb<{
+        id: string;
+        attempt_count: number;
+        max_attempts: number;
+        expires_at: string;
+        consumed_at: string | null;
+      }>(
+        `
+        SELECT id, attempt_count, max_attempts, expires_at::text AS expires_at, consumed_at::text AS consumed_at
+        FROM public.auth_email_challenges
+        WHERE LOWER(email) = LOWER($1)
+          AND challenge_type = 'password_recovery'
+        ORDER BY created_at DESC
+        LIMIT 1
+        `,
+        [profile.email]
+      );
+      const challenge = challengeRes.rows[0] ?? null;
+
+      if (!challenge || challenge.consumed_at) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_RECOVERY_CODE',
+          message: 'Invalid, used, or expired password recovery code. Request a new code.',
+        });
+        return;
+      }
+
+      if (challenge.attempt_count >= challenge.max_attempts) {
+        res.status(429).json({
+          ok: false,
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Maximum recovery code attempts reached. Request a new recovery code.',
+        });
+        return;
+      }
+
+      if (new Date(challenge.expires_at).getTime() <= nowMs) {
+        res.status(400).json({
+          ok: false,
+          code: 'CODE_EXPIRED',
+          message: 'This password recovery code has expired. Request a new code.',
+        });
+        return;
+      }
+
+      const verified = await getVerifyOtpFn()({
+        email: profile.email,
+        token: cleanCode,
+        type: 'recovery',
+      });
+
+      const signOutFn =
+        options?.authService?.signOut ??
+        ((jwt: string, scope?: 'global' | 'local' | 'others') =>
+          getSupabaseAdminClient()!.auth.admin.signOut(jwt, scope));
+
+      if (verified.data?.session?.access_token) {
+        try {
+          await signOutFn(verified.data.session.access_token, 'local');
+        } catch {
+          // Best-effort revocation; recovery verify never issues login cookies
+        }
+      }
+
+      if (verified.error || !verified.data?.user) {
+        const errMsg = (verified.error?.message ?? '').toLowerCase();
+        const isExpired = errMsg.includes('expired') && !errMsg.includes('invalid');
+        const upd = await queryDb<{ attempt_count: number }>(
+          `
+          UPDATE public.auth_email_challenges
+          SET attempt_count = attempt_count + 1
+          WHERE id = $1 AND consumed_at IS NULL
+          RETURNING attempt_count
+          `,
+          [challenge.id]
+        );
+        const nextAttempts = upd.rows[0]?.attempt_count ?? challenge.attempt_count + 1;
+
+        if (nextAttempts >= challenge.max_attempts) {
+          res.status(429).json({
+            ok: false,
+            code: 'TOO_MANY_ATTEMPTS',
+            message: 'Maximum recovery code attempts reached. Request a new recovery code.',
+          });
+          return;
+        }
+        if (isExpired) {
+          res.status(400).json({
+            ok: false,
+            code: 'CODE_EXPIRED',
+            message: 'This password recovery code has expired. Request a new code.',
+          });
+          return;
+        }
+
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_RECOVERY_CODE',
+          message: 'Invalid or expired password recovery code.',
+        });
+        return;
+      }
+
+      const recoveryToken = crypto.randomBytes(32).toString('hex');
+      const recoveryTokenHash = crypto.createHash('sha256').update(recoveryToken).digest('hex');
+      const consumedAtIso = new Date(nowMs).toISOString();
+      const tokenExpiresIso = new Date(nowMs + recoveryTokenTtlSeconds * 1000).toISOString();
+
+      await queryDb(
+        `
+        UPDATE public.auth_email_challenges
+        SET consumed_at = $2::timestamptz,
+            recovery_token_hash = $3,
+            recovery_token_expires_at = $4::timestamptz
+        WHERE id = $1
+        `,
+        [challenge.id, consumedAtIso, recoveryTokenHash, tokenExpiresIso]
+      );
+
+      res.json({
+        ok: true,
+        recoveryToken,
+        expiresInSeconds: recoveryTokenTtlSeconds,
+        message: 'Recovery code verified. Set your new password.',
+      });
+    })
+  );
+
+  router.post(
+    '/recover/reset',
+    recoverResetLimiter.middleware,
+    ensureBackendReady,
+    asyncHandler(async (req, res) => {
+      const { recoveryToken, newPassword } = req.body ?? {};
+      const cleanToken = typeof recoveryToken === 'string' ? recoveryToken.trim() : '';
+
+      if (
+        cleanToken.length < 32 ||
+        typeof newPassword !== 'string' ||
+        newPassword.length < 8
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Valid recovery verification token and new password (minimum 8 characters) are required.',
+        });
+        return;
+      }
+
+      const nowIso = new Date(getNowMs()).toISOString();
+      const tokenHash = crypto.createHash('sha256').update(cleanToken).digest('hex');
+
+      const claimed = await queryDb<{
+        id: string;
+        user_id: string | null;
+        email: string;
+      }>(
+        `
+        UPDATE public.auth_email_challenges
+        SET recovery_token_consumed_at = $2::timestamptz
+        WHERE recovery_token_hash = $1
+          AND challenge_type = 'password_recovery'
+          AND recovery_token_consumed_at IS NULL
+          AND recovery_token_expires_at > $2::timestamptz
+        RETURNING id, user_id, email
+        `,
+        [tokenHash, nowIso]
+      );
+
+      const row = claimed.rows[0];
+      if (!row || !row.user_id) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_OR_EXPIRED_RECOVERY_TOKEN',
+          message: 'Recovery token is invalid, expired, or already used. Restart password recovery.',
+        });
+        return;
+      }
+
+      const profileRes = await queryDb<{
+        full_name: string | null;
+        email: string;
+        account_status: AccountStatus;
+      }>(
+        `SELECT full_name, email, account_status FROM public.profiles WHERE id = $1 LIMIT 1`,
+        [row.user_id]
+      );
+      const profile = profileRes.rows[0];
+      if (profile && profile.account_status === 'closed') {
+        res.status(403).json({
+          ok: false,
+          code: 'ACCOUNT_INACTIVE',
+          message: 'Closed accounts cannot reset passwords.',
+        });
+        return;
+      }
+
+      const updateUserPasswordFn =
+        options?.authService?.updateUserPassword ??
+        ((userId: string, password: string) =>
+          getSupabaseAdminClient()!.auth.admin.updateUserById(userId, { password }));
+
+      const updated = await updateUserPasswordFn(row.user_id, newPassword);
+      if (updated.error) {
+        console.warn('Supabase Auth recovery updateUserById password failure:', updated.error.message);
+        res.status(400).json({
+          ok: false,
+          code: 'PASSWORD_UPDATE_FAILED',
+          message: 'Unable to update password. Ensure the new password meets security requirements.',
+        });
+        return;
+      }
+
+      void sendTransactionalEmailBestEffort('password_changed_recovery', () =>
+        sendPasswordChangedAlertEmail(
+          {
+            to: profile?.email ?? row.email,
+            fullName: profile?.full_name ?? null,
+            viaRecovery: true,
+            timestampIso: nowIso,
+          },
+          emailTransport
+        )
+      );
+
+      res.json({
+        ok: true,
+        message: 'Password reset successfully. Sign in with your new password.',
       });
     })
   );
@@ -1058,6 +2081,18 @@ export function createAuthRouterWithLimiters(
         });
         return;
       }
+
+      void sendTransactionalEmailBestEffort('password_changed_settings', () =>
+        sendPasswordChangedAlertEmail(
+          {
+            to: currentSnapshot.profile.email,
+            fullName: currentSnapshot.profile.fullName,
+            viaRecovery: false,
+            timestampIso: new Date(getNowMs()).toISOString(),
+          },
+          emailTransport
+        )
+      );
 
       res.json({
         ok: true,
@@ -1210,8 +2245,12 @@ export function createAuthRouterWithLimiters(
     router,
     limiters: {
       register: registerLimiter,
+      verifyEmail: verifyEmailLimiter,
+      resendVerification: resendVerificationLimiter,
       login: loginLimiter,
       recover: recoverLimiter,
+      recoverVerify: recoverVerifyLimiter,
+      recoverReset: recoverResetLimiter,
       updatePassword: updatePasswordLimiter,
     },
   };

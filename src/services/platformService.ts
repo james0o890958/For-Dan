@@ -31,7 +31,8 @@ export interface WithdrawalRequestInput {
   destinationAddress: string;
   memoOrTag?: string;
   grossAmount: number;
-  twoFactorCode: string;
+  twoFactorCode?: string;
+  currentPassword?: string;
 }
 
 export interface LedgerAdjustmentInput {

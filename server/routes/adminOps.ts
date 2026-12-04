@@ -5,6 +5,22 @@ import { withTransaction } from '../db';
 import { isAdminRole, requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import { normalizePhoneNumber } from '../services/phone';
+import { getSupabaseAdminClient, getSupabaseAuthClient } from '../supabase';
+import {
+  buildOtpAuthUri,
+  encryptTotpSecret,
+  generateTotpQrDataUrl,
+  generateTotpSecret,
+  verifyTotpCode,
+} from '../services/totp';
+import {
+  sendAccountStatusEmail,
+  sendAdminNotificationEmail,
+  sendKycStatusEmail,
+  sendTotpSecurityAlertEmail,
+  sendTransactionalEmailBestEffort,
+  type EmailTransportFn,
+} from '../services/emailService';
 import {
   addScaled,
   parseToScaled,
@@ -37,6 +53,9 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 export interface AdminOpsRouterOptions {
   pool?: Pool;
   authMiddleware?: RequestHandler;
+  sendEmailFn?: EmailTransportFn;
+  totpEncryptionKey?: string;
+  verifyPasswordFn?: (email: string, password: string) => Promise<boolean>;
 }
 
 const toIso = (val: unknown): string => {
@@ -360,51 +379,371 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
     })
   );
 
+  const verifyUserPassword = async (email: string, password: string): Promise<boolean> => {
+    if (options?.verifyPasswordFn) {
+      return options.verifyPasswordFn(email, password);
+    }
+    const authClient = getSupabaseAuthClient();
+    const adminClient = getSupabaseAdminClient();
+    if (!authClient || !adminClient) {
+      throw new Error('Supabase Auth clients are not configured.');
+    }
+    const verify = await authClient.auth.signInWithPassword({ email, password });
+    const tempToken = verify.data?.session?.access_token;
+    if (tempToken) {
+      try {
+        await adminClient.auth.admin.signOut(tempToken, 'local');
+      } catch {
+        // Best-effort cleanup of temporary verification session
+      }
+    }
+    return Boolean(!verify.error && verify.data?.user);
+  };
+
   router.post(
     '/account/2fa',
     auth,
+    asyncHandler(async (_req, res) => {
+      res.status(410).json({
+        ok: false,
+        code: 'DEPRECATED_ENDPOINT',
+        message:
+          'Direct boolean 2FA toggling is disabled. Use /api/account/2fa/setup and /api/account/2fa/verify to enroll an authenticator app.',
+      });
+    })
+  );
+
+  router.post(
+    '/account/2fa/setup',
+    auth,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
-      const { enabled } = req.body ?? {};
-      if (typeof enabled !== 'boolean') {
-        res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'enabled (boolean) is required.' });
-        return;
-      }
+      const secret = generateTotpSecret();
+      const encryptedPending = encryptTotpSecret(secret, options?.totpEncryptionKey);
 
       const outcome = await runInTx(async (client) => {
         await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
-        const upd = await client.query<{ totp_enabled: boolean }>(
-          `UPDATE public.profiles
-           SET totp_enabled = $2
-           WHERE id = $1 AND account_status = 'active'
-           RETURNING totp_enabled`,
-          [actor.userId, enabled]
+        const profRes = await client.query<{
+          email: string;
+          account_status: AccountStatus;
+          totp_enabled: boolean;
+        }>(
+          `SELECT email, account_status, totp_enabled
+           FROM public.profiles
+           WHERE id = $1
+           FOR UPDATE`,
+          [actor.userId]
         );
-        if (upd.rows.length === 0) {
+        const profile = profRes.rows[0];
+        if (!profile || profile.account_status !== 'active') {
           return { status: 403, code: 'ACCOUNT_INACTIVE', message: 'Account is not active.' } as const;
         }
+        if (profile.totp_enabled) {
+          return {
+            status: 409,
+            code: 'TOTP_ALREADY_ENABLED',
+            message: 'Authenticator app 2FA is already active. Disable it first before reconfiguring.',
+          } as const;
+        }
+
         await client.query(
-          `INSERT INTO public.notifications (user_id, title, message, category)
-           VALUES ($1, $2, $3, 'Account')`,
-          [
-            actor.userId,
-            enabled ? 'Two-Factor Verification Enabled' : 'Two-Factor Verification Disabled',
-            enabled
-              ? 'Withdrawal requests will require your 6-digit verification confirmation.'
-              : 'Two-factor verification setting was disabled on your account.',
-          ]
+          `UPDATE public.profiles
+           SET totp_pending_secret_encrypted = $2,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [actor.userId, encryptedPending]
         );
-        return { status: 200, twoFactorEnabled: Boolean(upd.rows[0].totp_enabled) } as const;
+
+        return { status: 200, email: profile.email } as const;
       });
 
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
       }
+
+      const otpauthUri = buildOtpAuthUri({
+        email: outcome.email,
+        secret,
+        issuer: 'Zoomex',
+      });
+      const qrCodeDataUrl = await generateTotpQrDataUrl(otpauthUri);
+
       res.json({
         ok: true,
-        message: outcome.twoFactorEnabled ? 'Two-factor verification enabled.' : 'Two-factor verification disabled.',
-        data: { twoFactorEnabled: outcome.twoFactorEnabled },
+        message: 'Scan the QR code with your authenticator app and enter a 6-digit code to activate 2FA.',
+        data: {
+          manualEntryKey: secret,
+          otpauthUri,
+          qrCodeDataUrl,
+        },
+      });
+    })
+  );
+
+  router.post(
+    '/account/2fa/verify',
+    auth,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const { code } = req.body ?? {};
+      const cleanCode = typeof code === 'string' ? code.trim() : '';
+      if (!/^\d{6}$/.test(cleanCode)) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Enter a valid 6-digit authenticator verification code.',
+        });
+        return;
+      }
+
+      const outcome = await runInTx(async (client) => {
+        await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
+        const profRes = await client.query<{
+          email: string;
+          full_name: string;
+          account_status: AccountStatus;
+          totp_enabled: boolean;
+          totp_pending_secret_encrypted: string | null;
+        }>(
+          `SELECT email, full_name, account_status, totp_enabled, totp_pending_secret_encrypted
+           FROM public.profiles
+           WHERE id = $1
+           FOR UPDATE`,
+          [actor.userId]
+        );
+        const profile = profRes.rows[0];
+        if (!profile || profile.account_status !== 'active') {
+          return { status: 403, code: 'ACCOUNT_INACTIVE', message: 'Account is not active.' } as const;
+        }
+        if (profile.totp_enabled) {
+          return {
+            status: 409,
+            code: 'TOTP_ALREADY_ENABLED',
+            message: 'Authenticator app 2FA is already enabled on this account.',
+          } as const;
+        }
+        if (!profile.totp_pending_secret_encrypted) {
+          return {
+            status: 400,
+            code: 'TOTP_SETUP_NOT_STARTED',
+            message: 'Generate an authenticator setup QR code first before verifying.',
+          } as const;
+        }
+
+        const check = verifyTotpCode({
+          encryptedSecret: profile.totp_pending_secret_encrypted,
+          code: cleanCode,
+          explicitKey: options?.totpEncryptionKey,
+        });
+        if (!check.valid || check.matchedStep === null) {
+          return {
+            status: 400,
+            code: 'INVALID_TOTP_CODE',
+            message: 'Invalid authenticator code. Confirm your device clock is synchronized and try again.',
+          } as const;
+        }
+
+        await client.query(
+          `UPDATE public.profiles
+           SET totp_enabled = TRUE,
+               totp_secret_encrypted = totp_pending_secret_encrypted,
+               totp_pending_secret_encrypted = NULL,
+               totp_last_used_step = $2,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [actor.userId, check.matchedStep]
+        );
+
+        await client.query(
+          `INSERT INTO public.notifications (user_id, title, message, category)
+           VALUES ($1, 'Authenticator App 2FA Enabled', 'Optional authenticator app protection is now active for withdrawal verification.', 'Account')`,
+          [actor.userId]
+        );
+
+        return {
+          status: 200,
+          email: profile.email,
+          fullName: profile.full_name,
+        } as const;
+      });
+
+      if ('code' in outcome) {
+        res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+        return;
+      }
+
+      void sendTransactionalEmailBestEffort('totp_enabled', () =>
+        sendTotpSecurityAlertEmail(
+          {
+            to: outcome.email,
+            fullName: outcome.fullName,
+            enabled: true,
+          },
+          options?.sendEmailFn
+        )
+      );
+
+      res.json({
+        ok: true,
+        message: 'Authenticator app two-factor authentication enabled.',
+        data: { twoFactorEnabled: true },
+      });
+    })
+  );
+
+  router.post(
+    '/account/2fa/disable',
+    auth,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const { currentPassword, code } = req.body ?? {};
+      const cleanCode = typeof code === 'string' ? code.trim() : '';
+
+      if (typeof currentPassword !== 'string' || !currentPassword || !/^\d{6}$/.test(cleanCode)) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Your current password and a valid 6-digit authenticator code are required to disable 2FA.',
+        });
+        return;
+      }
+
+      const preOutcome = await runInTx(async (client) => {
+        const profRes = await client.query<{
+          email: string;
+          account_status: AccountStatus;
+          totp_enabled: boolean;
+          totp_secret_encrypted: string | null;
+        }>(
+          `SELECT email, account_status, totp_enabled, totp_secret_encrypted
+           FROM public.profiles
+           WHERE id = $1
+           LIMIT 1`,
+          [actor.userId]
+        );
+        const profile = profRes.rows[0];
+        if (!profile || profile.account_status !== 'active') {
+          return { status: 403, code: 'ACCOUNT_INACTIVE', message: 'Account is not active.' } as const;
+        }
+        if (!profile.totp_enabled || !profile.totp_secret_encrypted) {
+          return {
+            status: 400,
+            code: 'TOTP_NOT_ENABLED',
+            message: 'Authenticator app 2FA is not currently enabled on this account.',
+          } as const;
+        }
+        return { status: 200, email: profile.email } as const;
+      });
+
+      if ('code' in preOutcome) {
+        res.status(preOutcome.status).json({
+          ok: false,
+          code: preOutcome.code,
+          message: preOutcome.message,
+        });
+        return;
+      }
+
+      const passwordValid = await verifyUserPassword(preOutcome.email, currentPassword);
+      if (!passwordValid) {
+        res.status(401).json({
+          ok: false,
+          code: 'INVALID_CURRENT_PASSWORD',
+          message: 'Current password is incorrect.',
+        });
+        return;
+      }
+
+      const outcome = await runInTx(async (client) => {
+        await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
+        const profRes = await client.query<{
+          email: string;
+          full_name: string;
+          account_status: AccountStatus;
+          totp_enabled: boolean;
+          totp_secret_encrypted: string | null;
+          totp_last_used_step: string | number | null;
+        }>(
+          `SELECT email, full_name, account_status, totp_enabled, totp_secret_encrypted, totp_last_used_step
+           FROM public.profiles
+           WHERE id = $1
+           FOR UPDATE`,
+          [actor.userId]
+        );
+        const profile = profRes.rows[0];
+        if (!profile || profile.account_status !== 'active') {
+          return { status: 403, code: 'ACCOUNT_INACTIVE', message: 'Account is not active.' } as const;
+        }
+        if (!profile.totp_enabled || !profile.totp_secret_encrypted) {
+          return {
+            status: 400,
+            code: 'TOTP_NOT_ENABLED',
+            message: 'Authenticator app 2FA is not currently enabled on this account.',
+          } as const;
+        }
+
+        const check = verifyTotpCode({
+          encryptedSecret: profile.totp_secret_encrypted,
+          code: cleanCode,
+          lastUsedStep: profile.totp_last_used_step,
+          explicitKey: options?.totpEncryptionKey,
+        });
+        if (!check.valid || check.matchedStep === null) {
+          return {
+            status: 400,
+            code: 'INVALID_TOTP_CODE',
+            message:
+              check.reason === 'replayed'
+                ? 'This authenticator code has already been used. Wait for the next 30-second code.'
+                : 'Invalid authenticator code.',
+          } as const;
+        }
+
+        await client.query(
+          `UPDATE public.profiles
+           SET totp_enabled = FALSE,
+               totp_secret_encrypted = NULL,
+               totp_pending_secret_encrypted = NULL,
+               totp_last_used_step = $2,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [actor.userId, check.matchedStep]
+        );
+
+        await client.query(
+          `INSERT INTO public.notifications (user_id, title, message, category)
+           VALUES ($1, 'Authenticator App 2FA Disabled', 'Optional authenticator app protection was disabled on your account.', 'Account')`,
+          [actor.userId]
+        );
+
+        return {
+          status: 200,
+          email: profile.email,
+          fullName: profile.full_name,
+        } as const;
+      });
+
+      if ('code' in outcome) {
+        res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+        return;
+      }
+
+      void sendTransactionalEmailBestEffort('totp_disabled', () =>
+        sendTotpSecurityAlertEmail(
+          {
+            to: outcome.email,
+            fullName: outcome.fullName,
+            enabled: false,
+          },
+          options?.sendEmailFn
+        )
+      );
+
+      res.json({
+        ok: true,
+        message: 'Authenticator app two-factor authentication disabled.',
+        data: { twoFactorEnabled: false },
       });
     })
   );
@@ -460,10 +799,14 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         .digest('hex');
       const last4Mask = `last4:${cleanDocNumber.slice(-4)}`;
 
-      const outcome = await runInTx(async (client) => {
+        const outcome = await runInTx(async (client) => {
         await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
-        const profRes = await client.query<{ account_status: AccountStatus }>(
-          `SELECT account_status FROM public.profiles WHERE id = $1 FOR KEY SHARE`,
+        const profRes = await client.query<{
+          account_status: AccountStatus;
+          email: string;
+          full_name: string;
+        }>(
+          `SELECT account_status, email, full_name FROM public.profiles WHERE id = $1 FOR KEY SHARE`,
           [actor.userId]
         );
         if (!profRes.rows[0] || profRes.rows[0].account_status !== 'active') {
@@ -508,13 +851,30 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           [actor.userId]
         );
 
-        return { status: 201, data: mapKycRow(ins.rows[0]) } as const;
+        return {
+          status: 201,
+          data: mapKycRow(ins.rows[0]),
+          recipientEmail: profRes.rows[0].email,
+          recipientName: profRes.rows[0].full_name,
+        } as const;
       });
 
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
       }
+
+      void sendTransactionalEmailBestEffort('kyc_submitted', () =>
+        sendKycStatusEmail(
+          {
+            to: outcome.recipientEmail || actor.email,
+            fullName: outcome.recipientName || actor.fullName,
+            status: 'submitted',
+          },
+          options?.sendEmailFn
+        )
+      );
+
       res.status(201).json({
         ok: true,
         message: 'Identity verification submitted for compliance review.',
@@ -1377,9 +1737,11 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           const custRes = await client.query<{
             id: string;
             public_user_id: string;
+            email: string;
+            full_name: string;
             account_status: AccountStatus;
           }>(
-            `SELECT id, public_user_id, account_status
+            `SELECT id, public_user_id, email, full_name, account_status
              FROM public.profiles
              WHERE id = $1
              FOR UPDATE`,
@@ -1435,13 +1797,32 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
             );
           }
 
-          return { status: 200, accountStatus } as const;
+          return {
+            status: 200,
+            accountStatus,
+            recipientEmail: customer.email,
+            recipientName: customer.full_name,
+          } as const;
         });
 
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
+
+        if (outcome.recipientEmail) {
+          void sendTransactionalEmailBestEffort('account_status_changed', () =>
+            sendAccountStatusEmail(
+              {
+                to: outcome.recipientEmail,
+                fullName: outcome.recipientName,
+                status: outcome.accountStatus,
+              },
+              options?.sendEmailFn
+            )
+          );
+        }
+
         res.json({
           ok: true,
           message: `Account status updated to ${outcome.accountStatus}.`,
@@ -1513,8 +1894,12 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         const ownerId = String(row.user_id);
         await client.query('SELECT public.acquire_user_account_lock($1)', [ownerId]);
 
-        const profRes = await client.query<{ public_user_id: string }>(
-          `SELECT public_user_id FROM public.profiles WHERE id = $1 FOR UPDATE`,
+        const profRes = await client.query<{
+          public_user_id: string;
+          email: string;
+          full_name: string;
+        }>(
+          `SELECT public_user_id, email, full_name FROM public.profiles WHERE id = $1 FOR UPDATE`,
           [ownerId]
         );
 
@@ -1561,13 +1946,33 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           ]
         );
 
-        return { status: 200, data: mapKycRow(updKyc.rows[0]) } as const;
+        return {
+          status: 200,
+          data: mapKycRow(updKyc.rows[0]),
+          recipientEmail: profRes.rows[0]?.email ?? null,
+          recipientName: profRes.rows[0]?.full_name ?? null,
+        } as const;
       });
 
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
       }
+
+      if (outcome.recipientEmail) {
+        void sendTransactionalEmailBestEffort(`kyc_${decision}`, () =>
+          sendKycStatusEmail(
+            {
+              to: outcome.recipientEmail!,
+              fullName: outcome.recipientName,
+              status: decision,
+              reason: decision === 'rejected' ? cleanReason : null,
+            },
+            options?.sendEmailFn
+          )
+        );
+      }
+
       res.json({ ok: true, message: `KYC ${decision}.`, data: outcome.data });
     })
   );
@@ -1600,11 +2005,13 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
       const outcome = await runInTx(async (client) => {
         const recipientsRes = await client.query<{
           id: string;
+          email: string | null;
+          full_name: string | null;
           kyc_status: KycStatus;
           account_status: AccountStatus;
           role: AppRole | null;
         }>(
-          `SELECT p.id, p.kyc_status, p.account_status, ur.role
+          `SELECT p.id, p.email, p.full_name, p.kyc_status, p.account_status, ur.role
            FROM public.profiles p
            LEFT JOIN public.user_roles ur ON ur.user_id = p.id`
         );
@@ -1619,7 +2026,13 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           return kycOk && statusOk;
         });
 
-        const uniqueTargetIds = Array.from(new Set(targets.map((t) => t.id)));
+        const uniqueTargetsById = new Map<string, { email: string | null; fullName: string | null }>();
+        for (const t of targets) {
+          if (!uniqueTargetsById.has(t.id)) {
+            uniqueTargetsById.set(t.id, { email: t.email, fullName: t.full_name });
+          }
+        }
+        const uniqueTargetIds = Array.from(uniqueTargetsById.keys());
         const filterSummary =
           recipientType === 'everyone'
             ? 'All customers'
@@ -1657,13 +2070,37 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           ]
         );
 
-        return campaign;
+        return {
+          campaign,
+          recipients: Array.from(uniqueTargetsById.values()).filter(
+            (r): r is { email: string; fullName: string | null } => Boolean(r.email)
+          ),
+        };
       });
+
+      if (outcome.recipients.length > 0) {
+        void Promise.allSettled(
+          outcome.recipients.map((r) =>
+            sendTransactionalEmailBestEffort('admin_notification_campaign', () =>
+              sendAdminNotificationEmail(
+                {
+                  to: r.email,
+                  fullName: r.fullName,
+                  title: cleanTitle,
+                  message: cleanMsg,
+                  category: cleanCategory,
+                },
+                options?.sendEmailFn
+              )
+            )
+          )
+        );
+      }
 
       res.status(201).json({
         ok: true,
-        message: `Delivered notification to ${outcome.recipientCount} customer(s).`,
-        data: outcome,
+        message: `Delivered notification to ${outcome.campaign.recipientCount} customer(s).`,
+        data: outcome.campaign,
       });
     })
   );
