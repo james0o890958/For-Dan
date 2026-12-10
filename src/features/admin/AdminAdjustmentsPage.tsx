@@ -33,6 +33,7 @@ export const AdminAdjustmentsPage: React.FC = () => {
   const [reversalOfTxId, setReversalOfTxId] = useState('');
   const [summaryNote, setSummaryNote] = useState('');
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [adjSubmitting, setAdjSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [invAsset, setInvAsset] = useState('USDT');
@@ -47,6 +48,11 @@ export const AdminAdjustmentsPage: React.FC = () => {
   const matchedCustomer = useMemo(
     () => customerProfiles.find((c) => c.publicUserId === publicUserId.trim()) ?? null,
     [customerProfiles, publicUserId]
+  );
+
+  const selectedAdjustmentInventory = useMemo(
+    () => companyInventory.find((i) => i.assetSymbol === assetSymbol) ?? null,
+    [companyInventory, assetSymbol]
   );
 
   const assetReconciliationSummary = useMemo(() => {
@@ -129,22 +135,28 @@ export const AdminAdjustmentsPage: React.FC = () => {
   };
 
   const handleConfirmAdjustment = async () => {
-    const res = await createLedgerAdjustment({
-      publicUserId,
-      assetSymbol,
-      direction,
-      amount: Number(amount),
-      sourceAccount,
-      reasonCode,
-      reversalOfTxId: reversalOfTxId.trim() || undefined,
-      summaryNote,
-    });
-    setConfirmOpen(false);
-    setFeedback({ ok: res.ok, text: res.message });
-    if (res.ok) {
-      setAmount('');
-      setReversalOfTxId('');
-      setSummaryNote('');
+    if (adjSubmitting) return;
+    setAdjSubmitting(true);
+    try {
+      const res = await createLedgerAdjustment({
+        publicUserId,
+        assetSymbol,
+        direction,
+        amount: Number(amount),
+        sourceAccount,
+        reasonCode,
+        reversalOfTxId: reversalOfTxId.trim() || undefined,
+        summaryNote,
+      });
+      setConfirmOpen(false);
+      setFeedback({ ok: res.ok, text: res.message });
+      if (res.ok) {
+        setAmount('');
+        setReversalOfTxId('');
+        setSummaryNote('');
+      }
+    } finally {
+      setAdjSubmitting(false);
     }
   };
 
@@ -395,6 +407,13 @@ export const AdminAdjustmentsPage: React.FC = () => {
                   placeholder="0.00"
                   className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-sm"
                 />
+                {direction === 'credit' && selectedAdjustmentInventory && (
+                  <p className="mt-1 text-[11px] text-[#686D76] dark:text-[#7E828A] font-mono-num">
+                    Available company inventory:{' '}
+                    {formatQty(selectedAdjustmentInventory.availableAmount)} {assetSymbol}
+                    {!selectedAdjustmentInventory.tradingEnabled ? ' (Paused)' : ''}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -747,8 +766,11 @@ export const AdminAdjustmentsPage: React.FC = () => {
         ]}
         confirmLabel="Post Ledger Entry"
         confirmTone={direction === 'debit' ? 'danger' : 'primary'}
+        confirmDisabled={adjSubmitting}
         onConfirm={handleConfirmAdjustment}
-        onCancel={() => setConfirmOpen(false)}
+        onCancel={() => {
+          if (!adjSubmitting) setConfirmOpen(false);
+        }}
       />
     </AdminLayout>
   );

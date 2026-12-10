@@ -31,6 +31,7 @@ export const ManualPurchasePaymentModal: React.FC<ManualPurchasePaymentModalProp
   const [actualAmount, setActualAmount] = useState('');
   const [paymentNote, setPaymentNote] = useState('');
   const [copiedField, setCopiedField] = useState<'address' | 'memo' | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
@@ -69,18 +70,30 @@ export const ManualPurchasePaymentModal: React.FC<ManualPurchasePaymentModalProp
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await onSubmitPayment({
-      orderId: order.id,
-      paymentTxHash: txHash,
-      actualAmountSent: Number(actualAmount),
-      paymentNote,
-    });
-    setFeedback({ ok: res.ok, text: res.message });
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await onSubmitPayment({
+        orderId: order.id,
+        paymentTxHash: txHash,
+        actualAmountSent: Number(actualAmount),
+        paymentNote,
+      });
+      setFeedback({ ok: res.ok, text: res.message });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleCancel = async () => {
-    const res = await onCancelOrder(order.id);
-    setFeedback({ ok: res.ok, text: res.message });
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await onCancelOrder(order.id);
+      setFeedback({ ok: res.ok, text: res.message });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const isPendingPayment = order.status === 'PENDING_PAYMENT';
@@ -295,17 +308,19 @@ export const ManualPurchasePaymentModal: React.FC<ManualPurchasePaymentModalProp
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <button
                 type="button"
+                disabled={submitting}
                 onClick={handleCancel}
-                className="px-4 h-10 rounded-lg bg-[#E8EAEE] dark:bg-[#242528] text-xs font-medium text-[#F0525E] hover:opacity-90"
+                className="px-4 h-10 rounded-lg bg-[#E8EAEE] dark:bg-[#242528] text-xs font-medium text-[#F0525E] hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 Cancel Order
               </button>
               <button
                 type="submit"
+                disabled={submitting}
                 data-testid="mpo-submit-payment-button"
-                className="px-5 h-10 rounded-lg bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
+                className="px-5 h-10 rounded-lg bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
               >
-                Submit Payment Reference
+                {submitting ? 'Submitting...' : 'Submit Payment Reference'}
               </button>
             </div>
           </form>

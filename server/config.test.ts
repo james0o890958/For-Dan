@@ -223,5 +223,8 @@ test('listSqlMigrationFiles discovers all ordered versioned SQL migrations', asy
     '009_manual_crypto_purchases.sql',
     '010_simplified_platform_upgrade.sql',
     '011_email_verification_and_auth_security.sql',
+    '012_password_resets.sql',
+    '013_phase1_financial_controls.sql',
+    '014_payment_idempotency_controls.sql',
   ]);
 });

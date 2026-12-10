@@ -112,15 +112,17 @@ test(
     const { port } = server.address() as AddressInfo;
     const baseUrl = `http://127.0.0.1:${port}/api`;
 
+    let pgAutoIdem = 0;
     async function api<T = unknown>(
       method: string,
       path: string,
-      opts?: { userId?: string; role?: AppRole; body?: unknown }
+      opts?: { userId?: string; role?: AppRole; body?: unknown; idempotencyKey?: string }
     ) {
       const headers: Record<string, string> = {};
       if (opts?.userId) headers['x-user-id'] = opts.userId;
       if (opts?.role) headers['x-user-role'] = opts.role;
       if (opts?.body !== undefined) headers['content-type'] = 'application/json';
+      if (method !== 'GET') headers['idempotency-key'] = opts?.idempotencyKey ?? `pg-int-${++pgAutoIdem}`;
       const response = await fetch(`${baseUrl}${path}`, {
         method,
         headers,
@@ -525,6 +527,20 @@ test(
             err.code === 'P0001' && /unresolved manual purchase orders remain/.test(err.message ?? '')
         );
 
+        // Insufficient company inventory blocks fulfilment (409)
+        const noInvFulfil = await api('POST', `/admin/purchase-orders/${otherOrder.id}/fulfil`, {
+          userId: TEST_FIXTURE_IDS.financeAdmin,
+          body: {},
+        });
+        assert.equal(noInvFulfil.status, 409);
+
+        // Fund company inventory BTC before concurrent fulfilment
+        await pool.query(
+          `INSERT INTO public.company_inventory (asset_symbol, available_amount, reserved_amount, committed_amount, min_threshold, trading_enabled)
+           VALUES ('BTC', 1.0, 0, 0, 0.05, TRUE)
+           ON CONFLICT (asset_symbol) DO UPDATE SET available_amount = 1.0, trading_enabled = TRUE`
+        );
+
         // CONCURRENT FULFILMENT RACE: fire two simultaneous requests (finance_admin + super_admin)
         const [f1, f2] = await Promise.all([
           api<ManualPurchaseOrder>('POST', `/admin/purchase-orders/${otherOrder.id}/fulfil`, {
@@ -543,7 +559,7 @@ test(
         assert.equal(wonFulfil.status, 'COMPLETED');
         assert.ok(wonFulfil.creditedTxId);
 
-        // Verify exact database state: 1 ledger_transaction, 1 ledger_entry, exact BTC balance delta
+        // Verify exact database state: 1 ledger_transaction, 1 ledger_entry, exact BTC balance delta, and inventory debit
         const ltxRes = await pool.query<{ id: string }>(
           `SELECT id FROM public.ledger_transactions WHERE idempotency_key = $1`,
           [`mpo-fulfil-${otherOrder.id}`]
@@ -565,6 +581,19 @@ test(
           [otherOwner]
         );
         assert.equal(Number(finalBtcBal.rows[0].available), 0.0111);
+
+        const invBtc = await pool.query<{ available_amount: string }>(
+          `SELECT available_amount::text FROM public.company_inventory WHERE asset_symbol = 'BTC'`
+        );
+        assert.equal(Number(invBtc.rows[0].available_amount), 0.9889);
+
+        const invMov = await pool.query<{ movement_type: string; delta_amount: string }>(
+          `SELECT movement_type, delta_amount::text FROM public.inventory_movements WHERE idempotency_key = $1`,
+          [`mpo-inv-deb-${otherOrder.id}`]
+        );
+        assert.equal(invMov.rows.length, 1);
+        assert.equal(invMov.rows[0].movement_type, 'trade_debit');
+        assert.equal(Number(invMov.rows[0].delta_amount), -0.0111);
 
         const eventsRes = await pool.query<{ to_status: string }>(
           `SELECT to_status FROM public.manual_purchase_order_events WHERE order_id = $1 ORDER BY created_at ASC`,

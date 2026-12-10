@@ -7,6 +7,7 @@ import type {
   AccountStatus,
   AppRole,
   Asset,
+  CompanyInventoryItem,
   DepositRecord,
   LedgerEntry,
   LedgerTransaction,
@@ -419,6 +420,18 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
       updatedAt: '2026-11-26T09:00:00.000Z',
     },
   ];
+  const startingInventory: CompanyInventoryItem[] = [
+    {
+      id: 'inv-btc',
+      assetSymbol: 'BTC',
+      availableAmount: 1.5,
+      reservedAmount: 0,
+      committedAmount: 0,
+      minThreshold: 0.1,
+      tradingEnabled: true,
+      updatedAt: '2026-11-26T09:00:00.000Z',
+    },
+  ];
   const ledgerTxs: LedgerTransaction[] = [];
 
   // Ordinary customer cannot perform financial ledger credit (authorized admin role required)
@@ -430,6 +443,7 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
     customerAccountStatus: 'active',
     existingOrders: [approved],
     balances: startingBalances,
+    companyInventory: startingInventory,
     ledgerTransactions: ledgerTxs,
     txId: 'ltx-fail-role',
     entryId: 'le-fail-role',
@@ -438,6 +452,47 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
     nowIso: '2026-11-26T10:08:00.000Z',
   });
   assert.equal(customerFulfilBlocked.ok, false);
+
+  // Arbitrary crypto override blocked
+  const overrideBlocked = fulfilManualPurchaseOrderRecord({
+    order: approved,
+    adminUserId: 'adm-fin',
+    adminLabel: 'Finance Admin',
+    adminRole: 'finance_admin',
+    customerAccountStatus: 'active',
+    finalCryptoAmount: approved.estimatedCryptoAmount * 2,
+    existingOrders: [approved],
+    balances: startingBalances,
+    companyInventory: startingInventory,
+    ledgerTransactions: ledgerTxs,
+    txId: 'ltx-fail-ovr',
+    entryId: 'le-fail-ovr',
+    balanceId: 'bal-new',
+    eventId: 'evt-f-ovr',
+    nowIso: '2026-11-26T10:08:00.000Z',
+  });
+  assert.equal(overrideBlocked.ok, false);
+  assert.match(overrideBlocked.error ?? '', /override/i);
+
+  // Insufficient company inventory blocked
+  const lowInventoryBlocked = fulfilManualPurchaseOrderRecord({
+    order: approved,
+    adminUserId: 'adm-fin',
+    adminLabel: 'Finance Admin',
+    adminRole: 'finance_admin',
+    customerAccountStatus: 'active',
+    existingOrders: [approved],
+    balances: startingBalances,
+    companyInventory: [{ ...startingInventory[0], availableAmount: 0.001 }],
+    ledgerTransactions: ledgerTxs,
+    txId: 'ltx-fail-inv',
+    entryId: 'le-fail-inv',
+    balanceId: 'bal-new',
+    eventId: 'evt-f-inv',
+    nowIso: '2026-11-26T10:08:00.000Z',
+  });
+  assert.equal(lowInventoryBlocked.ok, false);
+  assert.match(lowInventoryBlocked.error ?? '', /Insufficient company inventory/i);
 
   // Failed ledger commit keeps order APPROVED & balances unchanged
   const failedCommit = fulfilManualPurchaseOrderRecord({
@@ -448,6 +503,7 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
     customerAccountStatus: 'active',
     existingOrders: [approved],
     balances: startingBalances,
+    companyInventory: startingInventory,
     ledgerTransactions: ledgerTxs,
     txId: 'ltx-rollback',
     entryId: 'le-rollback',
@@ -460,7 +516,7 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
   assert.equal(approved.status, 'APPROVED');
   assert.equal(startingBalances[0].available, 0.25);
 
-  // Atomic fulfilment by finance_admin succeeds
+  // Atomic fulfilment by finance_admin succeeds & debits company inventory
   const fulfilled = fulfilManualPurchaseOrderRecord({
     order: approved,
     adminUserId: 'adm-fin',
@@ -469,6 +525,7 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
     customerAccountStatus: 'active',
     existingOrders: [approved],
     balances: startingBalances,
+    companyInventory: startingInventory,
     ledgerTransactions: ledgerTxs,
     txId: 'ltx-100',
     entryId: 'le-100',
@@ -482,6 +539,12 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
   assert.equal(fulfilled.data?.newTransaction.type, 'spot_buy');
   assert.equal(fulfilled.data?.newTransaction.idempotencyKey, 'mpo-fulfil-ord-1');
   assert.equal(fulfilled.data?.newEntry.deltaAmount, approved.estimatedCryptoAmount);
+  assert.equal(
+    fulfilled.data?.updatedCompanyInventory?.[0].availableAmount,
+    Number((1.5 - approved.estimatedCryptoAmount).toFixed(8))
+  );
+  assert.equal(fulfilled.data?.newInventoryMovement?.movementType, 'trade_debit');
+  assert.equal(fulfilled.data?.newInventoryMovement?.deltaAmount, -approved.estimatedCryptoAmount);
 
   const creditedBtcBal = fulfilled.data!.updatedBalances.find((b) => b.assetSymbol === 'BTC')!;
   assert.equal(
@@ -498,6 +561,7 @@ test('strict lifecycle state transitions, verification checklist, mandatory reje
     customerAccountStatus: 'active',
     existingOrders: [fulfilled.data!.updatedOrder],
     balances: fulfilled.data!.updatedBalances,
+    companyInventory: fulfilled.data!.updatedCompanyInventory,
     ledgerTransactions: [fulfilled.data!.newTransaction],
     txId: 'ltx-101',
     entryId: 'le-101',
@@ -549,6 +613,18 @@ test('HTTP routes enforce authentication, ownership isolation, RBAC, duplicate d
     addresses: [{ ...ACTIVE_RECEIVING_ADDR }] as ReceivingAddress[],
     orders: [] as ManualPurchaseOrder[],
     balances: [] as WalletBalance[],
+    companyInventory: [
+      {
+        id: 'inv-btc',
+        assetSymbol: 'BTC',
+        availableAmount: 2,
+        reservedAmount: 0,
+        committedAmount: 0,
+        minThreshold: 0.1,
+        tradingEnabled: true,
+        updatedAt: '2026-11-26T09:00:00.000Z',
+      },
+    ] as CompanyInventoryItem[],
     txs: [] as LedgerTransaction[],
     entries: [] as LedgerEntry[],
   };
@@ -614,6 +690,7 @@ test('HTTP routes enforce authentication, ownership isolation, RBAC, duplicate d
         expectedVersion: params.expectedVersion,
         existingOrders: state.orders,
         balances: state.balances,
+        companyInventory: state.companyInventory,
         ledgerTransactions: state.txs,
         txId: `ltx-${state.txs.length + 1}`,
         entryId: `le-${state.entries.length + 1}`,
@@ -624,13 +701,21 @@ test('HTTP routes enforce authentication, ownership isolation, RBAC, duplicate d
       if (!res.ok || !res.data) {
         return {
           ok: false,
-          statusCode: res.error?.includes('Duplicate') || res.error?.includes('concurrent') ? 409 : 400,
+          statusCode:
+            res.error?.includes('Duplicate') ||
+            res.error?.includes('concurrent') ||
+            res.error?.toLowerCase().includes('inventory')
+              ? 409
+              : 400,
           error: res.error,
         };
       }
       const idx = state.orders.findIndex((o) => o.id === params.order.id);
       state.orders[idx] = res.data.updatedOrder;
       state.balances = res.data.updatedBalances;
+      if (res.data.updatedCompanyInventory) {
+        state.companyInventory = res.data.updatedCompanyInventory;
+      }
       state.txs.push(res.data.newTransaction);
       state.entries.push(res.data.newEntry);
       return { ok: true, statusCode: 200, order: res.data.updatedOrder, txId: res.data.newTransaction.id };
@@ -673,21 +758,25 @@ test('HTTP routes enforce authentication, ownership isolation, RBAC, duplicate d
   const { port } = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${port}/api`;
 
+  let autoSeq = 0;
   async function apiCall(
     method: string,
     path: string,
-    opts?: { userId?: string; role?: AppRole; body?: unknown }
+    opts?: { userId?: string; role?: AppRole; body?: unknown; idempotencyKey?: string }
   ) {
     const headers: Record<string, string> = {};
     if (opts?.userId) headers['x-user-id'] = opts.userId;
     if (opts?.role) headers['x-user-role'] = opts.role;
     if (opts?.body !== undefined) headers['content-type'] = 'application/json';
+    if (method !== 'GET') {
+      headers['idempotency-key'] = opts?.idempotencyKey ?? `mpo-test-${++autoSeq}`;
+    }
     const response = await fetch(`${baseUrl}${path}`, {
       method,
       headers,
       body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
     });
-    const json = (await response.json()) as { ok: boolean; data?: unknown; message?: string };
+    const json = (await response.json()) as { ok: boolean; code?: string; data?: unknown; message?: string; idempotentReplay?: boolean };
     return { status: response.status, body: json };
   }
 
@@ -697,19 +786,39 @@ test('HTTP routes enforce authentication, ownership isolation, RBAC, duplicate d
     assert.equal(unauth.status, 401);
 
     // Customer creates BUY order (attempting client-tampered price/fee is ignored)
+    const createPayload = {
+      pairSymbol: 'BTC/USDT',
+      side: 'buy',
+      orderType: 'MARKET',
+      requestedQuoteAmount: 500,
+      receivingAddressId: ACTIVE_RECEIVING_ADDR.id,
+      feeRate: 0,
+      referencePrice: 1,
+    };
     const createRes = await apiCall('POST', '/purchase-orders', {
       userId: 'cust-1',
-      body: {
-        pairSymbol: 'BTC/USDT',
-        side: 'buy',
-        orderType: 'MARKET',
-        requestedQuoteAmount: 500,
-        receivingAddressId: ACTIVE_RECEIVING_ADDR.id,
-        feeRate: 0,
-        referencePrice: 1,
-      },
+      idempotencyKey: 'mpo-create-fixed-key',
+      body: createPayload,
     });
     assert.equal(createRes.status, 201);
+
+    // Retrying create with same idempotencyKey & payload returns replay without creating a 2nd order
+    const createReplayRes = await apiCall('POST', '/purchase-orders', {
+      userId: 'cust-1',
+      idempotencyKey: 'mpo-create-fixed-key',
+      body: createPayload,
+    });
+    assert.equal(createReplayRes.status, 200);
+    assert.equal(createReplayRes.body.idempotentReplay, true);
+    assert.equal(state.orders.length, 1);
+
+    // Reusing same idempotencyKey with different amount is rejected with 409 CONFLICT
+    const createConflictRes = await apiCall('POST', '/purchase-orders', {
+      userId: 'cust-1',
+      idempotencyKey: 'mpo-create-fixed-key',
+      body: { ...createPayload, requestedQuoteAmount: 750 },
+    });
+    assert.equal(createConflictRes.status, 409);
 
     const createdOrder = createRes.body.data as ManualPurchaseOrder;
     assert.equal(createdOrder.referencePrice, 90000);
@@ -726,12 +835,22 @@ test('HTTP routes enforce authentication, ownership isolation, RBAC, duplicate d
     });
     assert.equal(otherPay.status, 404);
 
-    // Customer submits payment proof
-    const payRes = await apiCall('POST', `/purchase-orders/${createdOrder.id}/payment`, {
-      userId: 'cust-1',
-      body: { paymentTxHash: 'TXHASH_VALID_HTTP_123456', actualAmountSent: 500 },
-    });
+    // Customer submits payment proof (and concurrent retry with same key returns clean replay)
+    const [payRes, payConcurrentReplay] = await Promise.all([
+      apiCall('POST', `/purchase-orders/${createdOrder.id}/payment`, {
+        userId: 'cust-1',
+        idempotencyKey: 'mpo-pay-fixed-key',
+        body: { paymentTxHash: 'TXHASH_VALID_HTTP_123456', actualAmountSent: 500 },
+      }),
+      apiCall('POST', `/purchase-orders/${createdOrder.id}/payment`, {
+        userId: 'cust-1',
+        idempotencyKey: 'mpo-pay-fixed-key',
+        body: { paymentTxHash: 'TXHASH_VALID_HTTP_123456', actualAmountSent: 500 },
+      }),
+    ]);
     assert.equal(payRes.status, 200);
+    assert.equal(payConcurrentReplay.status, 200);
+    assert.equal(payConcurrentReplay.body.idempotentReplay, true);
 
     // Customer forbidden from admin endpoints
     const custAdminRes = await apiCall('POST', `/admin/purchase-orders/${createdOrder.id}/review`, {
@@ -773,13 +892,24 @@ test('HTTP routes enforce authentication, ownership isolation, RBAC, duplicate d
     });
     assert.equal(custFulfilRes.status, 403);
 
-    // Finance admin fulfils & credits customer balance once
-    const fulfilRes = await apiCall('POST', `/admin/purchase-orders/${createdOrder.id}/fulfil`, {
-      userId: 'adm-fin',
-      role: 'finance_admin',
-      body: {},
-    });
+    // Finance admin fulfils & credits customer balance once, concurrent duplicate replay does not double credit
+    const [fulfilRes, fulfilReplayRes] = await Promise.all([
+      apiCall('POST', `/admin/purchase-orders/${createdOrder.id}/fulfil`, {
+        userId: 'adm-fin',
+        role: 'finance_admin',
+        idempotencyKey: 'mpo-fulfil-fixed-key',
+        body: {},
+      }),
+      apiCall('POST', `/admin/purchase-orders/${createdOrder.id}/fulfil`, {
+        userId: 'adm-fin',
+        role: 'finance_admin',
+        idempotencyKey: 'mpo-fulfil-fixed-key',
+        body: {},
+      }),
+    ]);
     assert.equal(fulfilRes.status, 200);
+    assert.equal(fulfilReplayRes.status, 200);
+    assert.equal(fulfilReplayRes.body.idempotentReplay, true);
 
     const fulfilledOrder = fulfilRes.body.data as ManualPurchaseOrder;
     assert.equal(fulfilledOrder.status, 'COMPLETED');

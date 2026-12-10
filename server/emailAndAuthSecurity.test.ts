@@ -972,7 +972,17 @@ test('Optional RFC 6238 TOTP setup/verify/disable and withdrawal authorization r
 
   async function runSql(text: string, params: unknown[] = []): Promise<QueryResult<Record<string, unknown>>> {
     const sql = text.replace(/\s+/g, ' ').trim();
-    if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql) || sql.startsWith('SELECT public.acquire_user_account_lock')) {
+    if (
+      /^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql) ||
+      sql.startsWith('SELECT public.acquire_user_account_lock') ||
+      sql.startsWith('SELECT pg_advisory_xact_lock')
+    ) {
+      return makeQueryResult([]);
+    }
+    if (sql.includes('FROM public.payment_idempotency_records')) {
+      return makeQueryResult([]);
+    }
+    if (sql.startsWith('INSERT INTO public.payment_idempotency_records')) {
       return makeQueryResult([]);
     }
     if (sql.includes('FROM public.profiles WHERE id = $1')) {
@@ -1137,6 +1147,7 @@ test('Optional RFC 6238 TOTP setup/verify/disable and withdrawal authorization r
         networkCode: 'TRC20',
         destinationAddress: 'TRxValidDestination123456',
         grossAmount: 25,
+        idempotencyKey: 'wd-nopw-1',
       }),
     });
     assert.equal(noPwWd.status, 400);
@@ -1151,6 +1162,7 @@ test('Optional RFC 6238 TOTP setup/verify/disable and withdrawal authorization r
         destinationAddress: 'TRxValidDestination123456',
         grossAmount: 25,
         currentPassword: 'WrongPassword!',
+        idempotencyKey: 'wd-badpw-1',
       }),
     });
     assert.equal(badPwWd.status, 401);
@@ -1223,6 +1235,7 @@ test('Optional RFC 6238 TOTP setup/verify/disable and withdrawal authorization r
         destinationAddress: 'TRxValidDestination123456',
         grossAmount: 20,
         twoFactorCode: '123456',
+        idempotencyKey: 'wd-fakecode-1',
       }),
     });
     assert.equal(fakeWdCode.status, 400);
@@ -1308,7 +1321,17 @@ test('Resend email outages do not reverse committed login, KYC review, or deposi
 
   async function runSql(text: string): Promise<QueryResult<Record<string, unknown>>> {
     const sql = text.replace(/\s+/g, ' ').trim();
-    if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql) || sql.startsWith('SELECT public.acquire_user_account_lock')) {
+    if (
+      /^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql) ||
+      sql.startsWith('SELECT public.acquire_user_account_lock') ||
+      sql.startsWith('SELECT pg_advisory_xact_lock')
+    ) {
+      return makeQueryResult([]);
+    }
+    if (sql.includes('FROM public.payment_idempotency_records')) {
+      return makeQueryResult([]);
+    }
+    if (sql.startsWith('INSERT INTO public.payment_idempotency_records')) {
       return makeQueryResult([]);
     }
     if (sql.includes('FROM public.profiles WHERE LOWER(email) = LOWER($1)')) {
@@ -1630,6 +1653,7 @@ test('Resend email outages do not reverse committed login, KYC review, or deposi
           networkCode: 'TRC20',
           amount: 100,
           txHash: 'txhashnonblocking0001',
+          idempotencyKey: 'dep-nonblocking-1',
         }),
       });
       assert.equal(depRes.status, 201);

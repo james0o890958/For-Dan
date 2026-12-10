@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
 import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
+import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
 import {
   getAssetUsdtLivePrice,
   getVerifiedLivePrice,
@@ -544,9 +545,14 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
           return;
         }
 
+        const requestedAmountStoredScaled =
+          quoteKind === 'buy'
+            ? quoteValueUsdtScaled
+            : roundScaled(parsedAmountScaled, baseAssetMeta.decimals);
+
         const custBalRow = balances.find((b) => b.asset_symbol === spendAsset);
         const custAvailScaled = parseToScaled(custBalRow?.available ?? '0');
-        if (custAvailScaled < parsedAmountScaled) {
+        if (custAvailScaled < requestedAmountStoredScaled) {
           res.status(400).json({
             ok: false,
             code: 'INSUFFICIENT_BALANCE',
@@ -576,12 +582,14 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
           }>(
             `INSERT INTO public.price_quotes (
                id, user_id, quote_kind, pair_symbol, side, from_asset, to_asset,
+               requested_amount, quoted_receive_amount, quoted_fee_amount, quoted_usd_equivalent,
                raw_market_price, customer_execution_price, spread_bps, fee_rate,
                source_name, status, expires_at
              ) VALUES (
                $1, $2, 'spot', $3, $4, $5, $6,
                $7, $8, $9, $10,
-               $11, 'ACTIVE', NOW() + ($12 || ' seconds')::interval
+               $11, $12, $13, $14,
+               $15, 'ACTIVE', NOW() + ($16 || ' seconds')::interval
              )
              RETURNING id, expires_at::text AS expires_at, created_at::text AS created_at`,
             [
@@ -591,6 +599,10 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
               quoteKind,
               spendAsset,
               receiveAsset,
+              scaledToFixed(requestedAmountStoredScaled, 18),
+              scaledToFixed(receiveAmountScaled, 18),
+              scaledToFixed(feeUsdtScaled, 18),
+              scaledToFixed(quoteValueUsdtScaled, 18),
               scaledToFixed(rawPriceScaled, 18),
               scaledToFixed(execPriceScaled, 18),
               spreadBps,
@@ -610,7 +622,7 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
           side: quoteKind,
           fromAsset: spendAsset,
           toAsset: receiveAsset,
-          fromAmount: scaledToNumber(parsedAmountScaled, 8),
+          fromAmount: scaledToNumber(requestedAmountStoredScaled, quoteKind === 'buy' ? 8 : baseAssetMeta.decimals),
           estimatedToAmount: scaledToNumber(receiveAmountScaled, 8),
           rawMarketPrice: scaledToNumber(rawPriceScaled, 8),
           executionRate: scaledToNumber(execPriceScaled, 8),
@@ -652,17 +664,22 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
           ),
           client.query<{
             symbol: string;
+            base_asset: string;
+            quote_asset: string;
             fee_rate: string;
             buy_spread_bps: number;
             sell_spread_bps: number;
             max_price_age_seconds: number;
             quote_ttl_seconds: number;
             is_enabled: boolean;
+            buy_enabled: boolean;
+            sell_enabled: boolean;
           }>(
-            `SELECT symbol, fee_rate::text AS fee_rate, buy_spread_bps, sell_spread_bps,
-                    max_price_age_seconds, quote_ttl_seconds, is_enabled
+            `SELECT symbol, base_asset, quote_asset, fee_rate::text AS fee_rate, buy_spread_bps, sell_spread_bps,
+                    max_price_age_seconds, quote_ttl_seconds, is_enabled, buy_enabled, sell_enabled
              FROM public.trading_pairs
-             WHERE base_asset = ANY($1::varchar[]) AND quote_asset = 'USDT'`,
+             WHERE (base_asset = ANY($1::varchar[]) AND quote_asset = 'USDT')
+                OR (base_asset = ANY($1::varchar[]) AND quote_asset = ANY($1::varchar[]))`,
             [[cleanedFrom, cleanedTo]]
           ),
           client.query<{ asset_symbol: string; available: string }>(
@@ -709,6 +726,39 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
 
       const fromPair = convSetup.pairs.find((p) => p.symbol === `${cleanedFrom}/USDT`);
       const toPair = convSetup.pairs.find((p) => p.symbol === `${cleanedTo}/USDT`);
+      const directForwardPair = convSetup.pairs.find((p) => p.symbol === `${cleanedFrom}/${cleanedTo}`);
+      const directReversePair = convSetup.pairs.find((p) => p.symbol === `${cleanedTo}/${cleanedFrom}`);
+
+      if (
+        (cleanedFrom !== 'USDT' && (!fromPair || !fromPair.is_enabled)) ||
+        (cleanedTo !== 'USDT' && (!toPair || !toPair.is_enabled)) ||
+        (directForwardPair && !directForwardPair.is_enabled) ||
+        (directReversePair && !directReversePair.is_enabled)
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'PAIR_DISABLED',
+          message: `Trading pair required to convert ${cleanedFrom} to ${cleanedTo} is disabled.`,
+        });
+        return;
+      }
+      if (cleanedFrom !== 'USDT' && fromPair?.sell_enabled === false) {
+        res.status(400).json({
+          ok: false,
+          code: 'SIDE_DISABLED',
+          message: `Selling ${cleanedFrom} is currently disabled.`,
+        });
+        return;
+      }
+      if (cleanedTo !== 'USDT' && toPair?.buy_enabled === false) {
+        res.status(400).json({
+          ok: false,
+          code: 'SIDE_DISABLED',
+          message: `Buying ${cleanedTo} is currently disabled.`,
+        });
+        return;
+      }
+
       const maxAge = Math.min(
         fromPair?.max_price_age_seconds ?? 30,
         toPair?.max_price_age_seconds ?? 30
@@ -806,12 +856,14 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
         }>(
           `INSERT INTO public.price_quotes (
              id, user_id, quote_kind, pair_symbol, side, from_asset, to_asset,
+             requested_amount, quoted_receive_amount, quoted_fee_amount, quoted_usd_equivalent,
              raw_market_price, customer_execution_price, spread_bps, fee_rate,
              source_name, status, expires_at
            ) VALUES (
              $1, $2, 'convert', $3, 'convert', $4, $5,
              $6, $7, $8, $9,
-             $10, 'ACTIVE', NOW() + ($11 || ' seconds')::interval
+             $10, $11, $12, $13,
+             $14, 'ACTIVE', NOW() + ($15 || ' seconds')::interval
            )
            RETURNING id, expires_at::text AS expires_at, created_at::text AS created_at`,
           [
@@ -820,6 +872,10 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
             referencePairSymbol,
             cleanedFrom,
             cleanedTo,
+            scaledToFixed(fromAmountRounded, 18),
+            scaledToFixed(toAmountScaled, 18),
+            scaledToFixed(feeAmountScaled, 18),
+            scaledToFixed(usdEquivalentScaled, 18),
             scaledToFixed(rawRateScaled, 18),
             scaledToFixed(execRateScaled, 18),
             spreadBps,
@@ -863,21 +919,24 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
     auth,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
-      const { quoteId, amount, idempotencyKey } = req.body ?? {};
+      const { quoteId, amount } = req.body ?? {};
       const cleanedQuoteId = typeof quoteId === 'string' ? quoteId.trim() : '';
-      const cleanedIdempotency =
-        typeof idempotencyKey === 'string' && idempotencyKey.trim()
-          ? idempotencyKey.trim()
-          : '';
 
       if (!UUID_REGEX.test(cleanedQuoteId)) {
         res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Valid quoteId is required.' });
         return;
       }
-      if (!cleanedIdempotency) {
-        res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'idempotencyKey is required.' });
+
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey is required.',
+        });
         return;
       }
+      const cleanedIdempotency = idem.key;
 
       let amountScaled: bigint;
       try {
@@ -890,53 +949,67 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
       }
 
       try {
-        const outcome = await runInTx(async (client) => {
-          await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
+        const idemOutcome = await runInTx(async (client) => {
+          return executeWithIdempotency({
+            client,
+            scope: 'trading_execute',
+            actorId: actor.userId,
+            idempotencyKey: cleanedIdempotency,
+            payload: {
+              quoteId: cleanedQuoteId,
+              amount: scaledToFixed(roundScaled(amountScaled, 18), 18),
+            },
+            run: async () => {
+              await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
 
-          // Idempotency replay checks before quote consumption
-          const [existingSpot, existingConv] = await Promise.all([
-            client.query(`SELECT * FROM public.spot_orders WHERE idempotency_key = $1 LIMIT 1`, [
-              cleanedIdempotency,
-            ]),
-            client.query(`SELECT * FROM public.conversions WHERE idempotency_key = $1 LIMIT 1`, [
-              cleanedIdempotency,
-            ]),
-          ]);
+              // Secondary defense-in-depth checks before quote consumption
+              const [existingSpot, existingConv] = await Promise.all([
+                client.query(`SELECT * FROM public.spot_orders WHERE idempotency_key = $1 LIMIT 1`, [
+                  cleanedIdempotency,
+                ]),
+                client.query(`SELECT * FROM public.conversions WHERE idempotency_key = $1 LIMIT 1`, [
+                  cleanedIdempotency,
+                ]),
+              ]);
 
-          if (existingSpot.rows.length > 0) {
-            const ord = mapSpotOrderRow(existingSpot.rows[0]);
-            if (ord.userId !== actor.userId) {
-              return { status: 409, code: 'CONFLICT', message: 'Idempotency key belongs to another account.' } as const;
-            }
-            const tradeRes = await client.query(
-              `SELECT * FROM public.trades WHERE order_id = $1 LIMIT 1`,
-              [ord.id]
-            );
-            return {
-              status: 200,
-              data: {
-                kind: 'spot' as const,
-                idempotentReplay: true,
-                order: ord,
-                trade: tradeRes.rows[0] ? mapTradeRow(tradeRes.rows[0]) : null,
-              },
-            } as const;
-          }
+              if (existingSpot.rows.length > 0) {
+                const ord = mapSpotOrderRow(existingSpot.rows[0]);
+                if (ord.userId !== actor.userId) {
+                  return { status: 409, code: 'CONFLICT', message: 'Idempotency key belongs to another account.' } as const;
+                }
+                const tradeRes = await client.query(
+                  `SELECT * FROM public.trades WHERE order_id = $1 LIMIT 1`,
+                  [ord.id]
+                );
+                const replaySpotData = {
+                  kind: 'spot' as const,
+                  idempotentReplay: true,
+                  order: ord,
+                  trade: tradeRes.rows[0] ? mapTradeRow(tradeRes.rows[0]) : null,
+                };
+                return {
+                  status: 200,
+                  data: replaySpotData,
+                  responseBody: { ok: true, idempotentReplay: true, data: replaySpotData },
+                } as const;
+              }
 
-          if (existingConv.rows.length > 0) {
-            const conv = mapConversionRow(existingConv.rows[0]);
-            if (conv.userId !== actor.userId) {
-              return { status: 409, code: 'CONFLICT', message: 'Idempotency key belongs to another account.' } as const;
-            }
-            return {
-              status: 200,
-              data: {
-                kind: 'convert' as const,
-                idempotentReplay: true,
-                conversion: conv,
-              },
-            } as const;
-          }
+              if (existingConv.rows.length > 0) {
+                const conv = mapConversionRow(existingConv.rows[0]);
+                if (conv.userId !== actor.userId) {
+                  return { status: 409, code: 'CONFLICT', message: 'Idempotency key belongs to another account.' } as const;
+                }
+                const replayConvData = {
+                  kind: 'convert' as const,
+                  idempotentReplay: true,
+                  conversion: conv,
+                };
+                return {
+                  status: 200,
+                  data: replayConvData,
+                  responseBody: { ok: true, idempotentReplay: true, data: replayConvData },
+                } as const;
+              }
 
           const profRes = await client.query<{ account_status: AccountStatus }>(
             `SELECT account_status FROM public.profiles WHERE id = $1 FOR KEY SHARE`,
@@ -951,8 +1024,8 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
             } as const;
           }
 
-          // Atomically consume an ACTIVE, non-expired quote belonging to this user
-          const consumeRes = await client.query<{
+          // Lock the quote row without consuming it yet so failed validations preserve valid quotes
+          const quoteRes = await client.query<{
             id: string;
             user_id: string;
             quote_kind: 'spot' | 'convert';
@@ -960,48 +1033,52 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
             side: 'buy' | 'sell' | 'convert';
             from_asset: string | null;
             to_asset: string | null;
+            requested_amount: string | null;
+            quoted_receive_amount: string | null;
+            quoted_fee_amount: string | null;
+            quoted_usd_equivalent: string | null;
             raw_market_price: string;
             customer_execution_price: string;
             spread_bps: number;
             fee_rate: string;
             source_name: string;
+            status: string;
+            expires_at: string;
+            is_expired: boolean;
           }>(
-            `UPDATE public.price_quotes
-             SET status = 'CONSUMED'
-             WHERE id = $1
-               AND user_id = $2
-               AND status = 'ACTIVE'
-               AND expires_at > NOW()
-             RETURNING id, user_id, quote_kind, pair_symbol, side, from_asset, to_asset,
-                       raw_market_price::text AS raw_market_price,
-                       customer_execution_price::text AS customer_execution_price,
-                       spread_bps, fee_rate::text AS fee_rate, source_name`,
+            `SELECT id, user_id, quote_kind, pair_symbol, side, from_asset, to_asset,
+                    requested_amount::text AS requested_amount,
+                    quoted_receive_amount::text AS quoted_receive_amount,
+                    quoted_fee_amount::text AS quoted_fee_amount,
+                    quoted_usd_equivalent::text AS quoted_usd_equivalent,
+                    raw_market_price::text AS raw_market_price,
+                    customer_execution_price::text AS customer_execution_price,
+                    spread_bps, fee_rate::text AS fee_rate, source_name,
+                    status, expires_at::text AS expires_at, (expires_at <= NOW()) AS is_expired
+             FROM public.price_quotes
+             WHERE id = $1 AND user_id = $2
+             FOR UPDATE`,
             [cleanedQuoteId, actor.userId]
           );
 
-          if (consumeRes.rows.length === 0) {
-            const inspectRes = await client.query<{ status: string; expires_at: string }>(
-              `SELECT status, expires_at::text AS expires_at
-               FROM public.price_quotes
-               WHERE id = $1 AND user_id = $2
-               LIMIT 1`,
-              [cleanedQuoteId, actor.userId]
-            );
-            const q = inspectRes.rows[0];
-            if (!q) {
-              return { status: 404, code: 'QUOTE_NOT_FOUND', message: 'Quote not found.' } as const;
+          const quote = quoteRes.rows[0];
+          if (!quote) {
+            return { status: 404, code: 'QUOTE_NOT_FOUND', message: 'Quote not found.' } as const;
+          }
+          if (quote.status === 'CONSUMED') {
+            return {
+              status: 409,
+              code: 'QUOTE_ALREADY_USED',
+              message: 'Quote has already been executed. Request a fresh quote.',
+            } as const;
+          }
+          if (quote.status !== 'ACTIVE' || quote.is_expired) {
+            if (quote.status === 'ACTIVE' && quote.is_expired) {
+              await client.query(
+                `UPDATE public.price_quotes SET status = 'EXPIRED' WHERE id = $1 AND status = 'ACTIVE'`,
+                [cleanedQuoteId]
+              );
             }
-            if (q.status === 'CONSUMED') {
-              return {
-                status: 409,
-                code: 'QUOTE_ALREADY_USED',
-                message: 'Quote has already been executed. Request a fresh quote.',
-              } as const;
-            }
-            await client.query(
-              `UPDATE public.price_quotes SET status = 'EXPIRED' WHERE id = $1 AND status = 'ACTIVE'`,
-              [cleanedQuoteId]
-            );
             return {
               status: 409,
               code: 'QUOTE_EXPIRED',
@@ -1009,7 +1086,22 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
             } as const;
           }
 
-          const quote = consumeRes.rows[0];
+          if (quote.requested_amount === null || quote.requested_amount === undefined) {
+            return {
+              status: 400,
+              code: 'QUOTE_INVALID',
+              message: 'Quote is missing a bound amount. Request a fresh quote.',
+            } as const;
+          }
+          const quotedRequestedScaled = parseToScaled(quote.requested_amount);
+          if (quotedRequestedScaled <= 0n) {
+            return {
+              status: 400,
+              code: 'QUOTE_INVALID',
+              message: 'Quote has an invalid bound amount. Request a fresh quote.',
+            } as const;
+          }
+
           const isConvert = quote.quote_kind === 'convert' || quote.side === 'convert';
 
           if (!isConvert) {
@@ -1084,12 +1176,23 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
               return { status: 400, code: 'ASSET_DISABLED', message: 'One or more assets are disabled.' } as const;
             }
 
+            const spendAsset = quote.side === 'buy' ? pair.quote_asset : pair.base_asset;
+            const receiveAsset = quote.side === 'buy' ? pair.base_asset : pair.quote_asset;
+            const roundedRequestScaled =
+              quote.side === 'buy'
+                ? roundScaled(amountScaled, 8)
+                : roundScaled(amountScaled, baseMeta.decimals);
+            if (amountScaled !== quotedRequestedScaled || roundedRequestScaled !== quotedRequestedScaled) {
+              return {
+                status: 400,
+                code: 'QUOTE_AMOUNT_MISMATCH',
+                message: `Execution amount must match the exact quoted amount (${scaledToFixed(quotedRequestedScaled, quote.side === 'buy' ? 8 : baseMeta.decimals)} ${spendAsset}).`,
+              } as const;
+            }
+
             const rawPriceScaled = parseToScaled(quote.raw_market_price);
             const execPriceScaled = parseToScaled(quote.customer_execution_price);
             const feeRateScaled = parseToScaled(quote.fee_rate);
-
-            const spendAsset = quote.side === 'buy' ? pair.quote_asset : pair.base_asset;
-            const receiveAsset = quote.side === 'buy' ? pair.base_asset : pair.quote_asset;
 
             let debitCustomerScaled: bigint;
             let creditCustomerScaled: bigint;
@@ -1100,7 +1203,7 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
             let spreadUsdtScaled: bigint;
 
             if (quote.side === 'buy') {
-              const grossUsdt = roundScaled(amountScaled, 8);
+              const grossUsdt = quotedRequestedScaled;
               feeUsdtScaled = roundScaled(mulScaled(grossUsdt, feeRateScaled), 8);
               const netForAsset = subScaled(grossUsdt, feeUsdtScaled);
               if (netForAsset <= 0n) {
@@ -1114,7 +1217,7 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
               const priceDiff = execPriceScaled > rawPriceScaled ? subScaled(execPriceScaled, rawPriceScaled) : 0n;
               spreadUsdtScaled = roundScaled(mulScaled(baseQtyScaled, priceDiff), 8);
             } else {
-              baseQtyScaled = roundScaled(amountScaled, baseMeta.decimals);
+              baseQtyScaled = quotedRequestedScaled;
               const grossUsdt = roundScaled(mulScaled(baseQtyScaled, execPriceScaled), 8);
               feeUsdtScaled = roundScaled(mulScaled(grossUsdt, feeRateScaled), 8);
               const netUsdt = roundScaled(subScaled(grossUsdt, feeUsdtScaled), quoteMeta.decimals);
@@ -1128,6 +1231,21 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
 
             if (creditCustomerScaled <= 0n || debitCustomerScaled <= 0n) {
               return { status: 400, code: 'VALIDATION_ERROR', message: 'Resulting trade quantity is zero.' } as const;
+            }
+
+            if (
+              (quote.quoted_receive_amount !== null &&
+                quote.quoted_receive_amount !== undefined &&
+                parseToScaled(quote.quoted_receive_amount) !== creditCustomerScaled) ||
+              (quote.quoted_fee_amount !== null &&
+                quote.quoted_fee_amount !== undefined &&
+                parseToScaled(quote.quoted_fee_amount) !== feeUsdtScaled)
+            ) {
+              return {
+                status: 409,
+                code: 'QUOTE_TERMS_MISMATCH',
+                message: 'Quote settlement terms no longer match the locked quote.',
+              } as const;
             }
 
             const orderValueUsdt = quote.side === 'buy' ? totalUsdtScaled : quoteAmountScaled;
@@ -1169,6 +1287,22 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
                 status: 409,
                 code: 'INSUFFICIENT_COMPANY_INVENTORY',
                 message: `Insufficient company inventory for ${receiveAsset}.`,
+              } as const;
+            }
+
+            // All Spot validations passed — now consume the quote before mutating balances/inventory
+            const consumeRes = await client.query<{ id: string }>(
+              `UPDATE public.price_quotes
+               SET status = 'CONSUMED'
+               WHERE id = $1 AND status = 'ACTIVE' AND expires_at > NOW()
+               RETURNING id`,
+              [quote.id]
+            );
+            if (consumeRes.rowCount !== 1) {
+              return {
+                status: 409,
+                code: 'QUOTE_EXPIRED',
+                message: 'Quote expired or was already executed. Request a fresh quote.',
               } as const;
             }
 
@@ -1348,14 +1482,16 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
               ]
             );
 
+            const spotPayload = {
+              kind: 'spot' as const,
+              idempotentReplay: false,
+              order: mapSpotOrderRow(ordRes.rows[0]),
+              trade: mapTradeRow(trRes.rows[0]),
+            };
             return {
               status: 201,
-              data: {
-                kind: 'spot' as const,
-                idempotentReplay: false,
-                order: mapSpotOrderRow(ordRes.rows[0]),
-                trade: mapTradeRow(trRes.rows[0]),
-              },
+              data: spotPayload,
+              responseBody: { ok: true, data: spotPayload },
             } as const;
           }
 
@@ -1367,13 +1503,27 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
           }
 
           const assetSymbols = [fromAsset, toAsset].sort();
-          const [assetsRes, balRes, invRes] = await Promise.all([
+          const [assetsRes, convPairsRes, balRes, invRes] = await Promise.all([
             client.query<{ symbol: string; decimals: number; is_enabled: boolean }>(
               `SELECT symbol, decimals, is_enabled
                FROM public.assets
                WHERE symbol = ANY($1::varchar[])
                ORDER BY symbol ASC`,
               [assetSymbols]
+            ),
+            client.query<{
+              symbol: string;
+              base_asset: string;
+              quote_asset: string;
+              is_enabled: boolean;
+              buy_enabled: boolean;
+              sell_enabled: boolean;
+            }>(
+              `SELECT symbol, base_asset, quote_asset, is_enabled, buy_enabled, sell_enabled
+               FROM public.trading_pairs
+               WHERE (base_asset = ANY($1::varchar[]) AND quote_asset = 'USDT')
+                  OR (base_asset = ANY($1::varchar[]) AND quote_asset = ANY($1::varchar[]))`,
+              [[fromAsset, toAsset]]
             ),
             client.query<{ id: string; asset_symbol: string; available: string }>(
               `SELECT id, asset_symbol, available::text AS available
@@ -1399,17 +1549,103 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
             return { status: 400, code: 'ASSET_DISABLED', message: 'One or more conversion assets are disabled.' } as const;
           }
 
+          const fromPair = convPairsRes.rows.find((p) => p.symbol === `${fromAsset}/USDT`);
+          const toPair = convPairsRes.rows.find((p) => p.symbol === `${toAsset}/USDT`);
+          const directForwardPair = convPairsRes.rows.find((p) => p.symbol === `${fromAsset}/${toAsset}`);
+          const directReversePair = convPairsRes.rows.find((p) => p.symbol === `${toAsset}/${fromAsset}`);
+
+          if (
+            (fromAsset !== 'USDT' && (!fromPair || !fromPair.is_enabled)) ||
+            (toAsset !== 'USDT' && (!toPair || !toPair.is_enabled)) ||
+            (directForwardPair && !directForwardPair.is_enabled) ||
+            (directReversePair && !directReversePair.is_enabled)
+          ) {
+            return {
+              status: 400,
+              code: 'PAIR_DISABLED',
+              message: `Trading pair required to convert ${fromAsset} to ${toAsset} is disabled.`,
+            } as const;
+          }
+          if (fromAsset !== 'USDT' && fromPair?.sell_enabled === false) {
+            return {
+              status: 400,
+              code: 'SIDE_DISABLED',
+              message: `Selling ${fromAsset} is currently disabled.`,
+            } as const;
+          }
+          if (toAsset !== 'USDT' && toPair?.buy_enabled === false) {
+            return {
+              status: 400,
+              code: 'SIDE_DISABLED',
+              message: `Buying ${toAsset} is currently disabled.`,
+            } as const;
+          }
+
+          const fromAmountRounded = roundScaled(amountScaled, fromMeta.decimals);
+          if (amountScaled !== quotedRequestedScaled || fromAmountRounded !== quotedRequestedScaled) {
+            return {
+              status: 400,
+              code: 'QUOTE_AMOUNT_MISMATCH',
+              message: `Execution amount must match the exact quoted amount (${scaledToFixed(quotedRequestedScaled, fromMeta.decimals)} ${fromAsset}).`,
+            } as const;
+          }
+
           const rawRateScaled = parseToScaled(quote.raw_market_price);
           const execRateScaled = parseToScaled(quote.customer_execution_price);
           const feeRateScaled = parseToScaled(quote.fee_rate);
 
-          const fromAmountRounded = roundScaled(amountScaled, fromMeta.decimals);
+          const usdEquivalentScaled =
+            quote.quoted_usd_equivalent !== null && quote.quoted_usd_equivalent !== undefined
+              ? parseToScaled(quote.quoted_usd_equivalent)
+              : fromAsset === 'USDT'
+                ? fromAmountRounded
+                : toAsset === 'USDT'
+                  ? mulScaled(fromAmountRounded, rawRateScaled)
+                  : -1n;
+
+          if (usdEquivalentScaled < 0n) {
+            return {
+              status: 400,
+              code: 'QUOTE_INVALID',
+              message: 'Conversion quote is missing verified USD value bounds. Request a fresh quote.',
+            } as const;
+          }
+          if (usdEquivalentScaled < parseToScaled('1')) {
+            return {
+              status: 400,
+              code: 'MIN_ORDER_NOT_MET',
+              message: 'Minimum conversion value is 1.00 USDT equivalent.',
+            } as const;
+          }
+          if (usdEquivalentScaled > parseToScaled('250000')) {
+            return {
+              status: 400,
+              code: 'MAX_ORDER_EXCEEDED',
+              message: 'Maximum single conversion value is 250,000 USDT equivalent.',
+            } as const;
+          }
+
           const grossToScaled = mulScaled(fromAmountRounded, execRateScaled);
           const feeAmountScaled = roundScaled(mulScaled(grossToScaled, feeRateScaled), toMeta.decimals);
           const toAmountScaled = roundScaled(subScaled(grossToScaled, feeAmountScaled), toMeta.decimals);
 
           if (fromAmountRounded <= 0n || toAmountScaled <= 0n) {
             return { status: 400, code: 'VALIDATION_ERROR', message: 'Conversion amount is too small.' } as const;
+          }
+
+          if (
+            (quote.quoted_receive_amount !== null &&
+              quote.quoted_receive_amount !== undefined &&
+              parseToScaled(quote.quoted_receive_amount) !== toAmountScaled) ||
+            (quote.quoted_fee_amount !== null &&
+              quote.quoted_fee_amount !== undefined &&
+              parseToScaled(quote.quoted_fee_amount) !== feeAmountScaled)
+          ) {
+            return {
+              status: 409,
+              code: 'QUOTE_TERMS_MISMATCH',
+              message: 'Conversion settlement terms no longer match the locked quote.',
+            } as const;
           }
 
           const fromBalRow = balRes.rows.find((b) => b.asset_symbol === fromAsset);
@@ -1435,6 +1671,22 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
               status: 409,
               code: 'INSUFFICIENT_COMPANY_INVENTORY',
               message: `Insufficient company inventory for ${toAsset}.`,
+            } as const;
+          }
+
+          // All Convert validations passed — now consume the quote before mutating balances/inventory
+          const consumeRes = await client.query<{ id: string }>(
+            `UPDATE public.price_quotes
+             SET status = 'CONSUMED'
+             WHERE id = $1 AND status = 'ACTIVE' AND expires_at > NOW()
+             RETURNING id`,
+            [quote.id]
+          );
+          if (consumeRes.rowCount !== 1) {
+            return {
+              status: 409,
+              code: 'QUOTE_EXPIRED',
+              message: 'Quote expired or was already executed. Request a fresh quote.',
             } as const;
           }
 
@@ -1569,16 +1821,34 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
             ]
           );
 
+          const convertPayload = {
+            kind: 'convert' as const,
+            idempotentReplay: false,
+            conversion: mapConversionRow(convRes.rows[0]),
+          };
           return {
             status: 201,
-            data: {
-              kind: 'convert' as const,
-              idempotentReplay: false,
-              conversion: mapConversionRow(convRes.rows[0]),
-            },
+            data: convertPayload,
+            responseBody: { ok: true, data: convertPayload },
           } as const;
+            },
+          });
         });
 
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({
+            ok: false,
+            code: idemOutcome.code,
+            message: idemOutcome.message,
+          });
+          return;
+        }
+
+        const outcome = idemOutcome.result;
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;

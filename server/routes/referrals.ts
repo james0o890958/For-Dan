@@ -5,6 +5,7 @@ import { getEnvConfig } from '../config';
 import { withTransaction } from '../db';
 import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
+import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
 import {
   addScaled,
   parseToScaled,
@@ -700,9 +701,25 @@ export function createReferralsRouter(options?: ReferralsRouterOptions): Router 
         return;
       }
       const cleanedNote = typeof note === 'string' ? note.trim() : '';
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey is required.',
+        });
+        return;
+      }
 
-      const outcome = await runInTx(async (client) => {
-        const refRes = await client.query<{
+      const idemOutcome = await runInTx(async (client) => {
+        return executeWithIdempotency({
+          client,
+          scope: 'referral_decision',
+          actorId: actor.userId,
+          idempotencyKey: idem.key,
+          payload: { referralId, action, note: cleanedNote },
+          run: async () => {
+            const refRes = await client.query<{
           id: string;
           inviter_user_id: string;
           invitee_user_id: string;
@@ -782,7 +799,11 @@ export function createReferralsRouter(options?: ReferralsRouterOptions): Router 
               `Marked referral ${referral.referral_code_used} ineligible. Reason: ${finalReason}`,
             ]
           );
-          return { status: 200, message: 'Referral marked ineligible.' } as const;
+          return {
+            status: 200,
+            message: 'Referral marked ineligible.',
+            responseBody: { ok: true, message: 'Referral marked ineligible.' },
+          } as const;
         }
 
         // approve_reward: atomically credit inviter via acquire_user_account_lock
@@ -905,9 +926,29 @@ export function createReferralsRouter(options?: ReferralsRouterOptions): Router 
           ]
         );
 
-        return { status: 200, message: 'Referral reward approved and credited.' } as const;
+        return {
+          status: 200,
+          message: 'Referral reward approved and credited.',
+          responseBody: { ok: true, message: 'Referral reward approved and credited.' },
+        } as const;
+          },
+        });
       });
 
+      if (idemOutcome.kind === 'replay') {
+        res.status(idemOutcome.status).json(idemOutcome.body);
+        return;
+      }
+      if (idemOutcome.kind === 'conflict') {
+        res.status(idemOutcome.status).json({
+          ok: false,
+          code: idemOutcome.code,
+          message: idemOutcome.message,
+        });
+        return;
+      }
+
+      const outcome = idemOutcome.result;
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;

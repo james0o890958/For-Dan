@@ -24,6 +24,7 @@ export const AdminDepositsPage: React.FC = () => {
 
   const [tab, setTab] = useState<'queue' | 'networks' | 'addresses'>('queue');
   const [notes, setNotes] = useState<Record<string, string>>({});
+  const [busyDepositId, setBusyDepositId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [addrCustomerUserId, setAddrCustomerUserId] = useState(profiles[0]?.id ?? '');
@@ -272,21 +273,32 @@ export const AdminDepositsPage: React.FC = () => {
                           {dep.confirmations < dep.requiredConfirmations && (
                             <button
                               type="button"
+                              disabled={busyDepositId === dep.id}
                               onClick={async () => {
-                                const res = await confirmDepositFinality(dep.id);
-                                setFeedback({ ok: res.ok, text: res.message });
+                                setBusyDepositId(dep.id);
+                                try {
+                                  const res = await confirmDepositFinality(dep.id);
+                                  setFeedback({ ok: res.ok, text: res.message });
+                                } finally {
+                                  setBusyDepositId(null);
+                                }
                               }}
-                              className="h-10 px-4 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:opacity-95"
+                              className="h-10 px-4 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
                             >
                               Verify Block Finality ({dep.requiredConfirmations}/{dep.requiredConfirmations})
                             </button>
                           )}
                           <button
                             type="button"
-                            disabled={!gate.allowed}
+                            disabled={!gate.allowed || busyDepositId === dep.id}
                             onClick={async () => {
-                              const res = await reviewDeposit(dep.id, 'approved', notes[dep.id] ?? '');
-                              setFeedback({ ok: res.ok, text: res.message });
+                              setBusyDepositId(dep.id);
+                              try {
+                                const res = await reviewDeposit(dep.id, 'approved', notes[dep.id] ?? '');
+                                setFeedback({ ok: res.ok, text: res.message });
+                              } finally {
+                                setBusyDepositId(null);
+                              }
                             }}
                             className="flex-1 h-10 rounded-full bg-[#10C478] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
                           >
@@ -294,11 +306,17 @@ export const AdminDepositsPage: React.FC = () => {
                           </button>
                           <button
                             type="button"
+                            disabled={busyDepositId === dep.id}
                             onClick={async () => {
-                              const res = await reviewDeposit(dep.id, 'rejected', notes[dep.id] ?? '');
-                              setFeedback({ ok: res.ok, text: res.message });
+                              setBusyDepositId(dep.id);
+                              try {
+                                const res = await reviewDeposit(dep.id, 'rejected', notes[dep.id] ?? '');
+                                setFeedback({ ok: res.ok, text: res.message });
+                              } finally {
+                                setBusyDepositId(null);
+                              }
                             }}
-                            className="flex-1 h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95"
+                            className="flex-1 h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             Reject
                           </button>

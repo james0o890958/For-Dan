@@ -274,6 +274,21 @@ test('Trading router allows unverified KYC buy/sell/convert quote & atomic execu
         buy_enabled: true,
         sell_enabled: true,
       },
+      {
+        symbol: 'ETH/USDT',
+        base_asset: 'ETH',
+        quote_asset: 'USDT',
+        fee_rate: '0.001',
+        min_order_usdt: '10',
+        max_order_usdt: '250000',
+        buy_spread_bps: 25,
+        sell_spread_bps: 25,
+        max_price_age_seconds: 120,
+        quote_ttl_seconds: 30,
+        is_enabled: true,
+        buy_enabled: true,
+        sell_enabled: true,
+      },
     ],
     balances: new Map<string, { id: string; available: string; reserved: string }>([
       ['USDT', { id: 'wb-usdt', available: '5000', reserved: '0' }],
@@ -293,6 +308,14 @@ test('Trading router allows unverified KYC buy/sell/convert quote & atomic execu
     conversions: [] as Array<Record<string, unknown>>,
     ledgerTxCount: 0,
     invMovementCount: 0,
+    idempotencyRecords: [] as Array<{
+      scope: string;
+      actor_id: string;
+      idempotency_key: string;
+      request_hash: string;
+      response_status: number;
+      response_body: Record<string, unknown>;
+    }>,
   };
 
   const mockClient = {
@@ -301,8 +324,25 @@ test('Trading router allows unverified KYC buy/sell/convert quote & atomic execu
       if (s === 'BEGIN' || s === 'COMMIT' || s === 'ROLLBACK') {
         return { rows: [], rowCount: 0 };
       }
-      if (s.includes('acquire_user_account_lock')) {
+      if (s.includes('acquire_user_account_lock') || s.includes('pg_advisory_xact_lock')) {
         return { rows: [{ acquire_user_account_lock: null }], rowCount: 1 };
+      }
+      if (s.includes('FROM public.payment_idempotency_records')) {
+        const found = state.idempotencyRecords.find(
+          (r) => r.scope === params[0] && r.idempotency_key === params[1]
+        );
+        return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+      }
+      if (s.startsWith('INSERT INTO public.payment_idempotency_records')) {
+        state.idempotencyRecords.push({
+          scope: String(params[0]),
+          actor_id: String(params[1]),
+          idempotency_key: String(params[2]),
+          request_hash: String(params[3]),
+          response_status: Number(params[4]),
+          response_body: JSON.parse(String(params[5])),
+        });
+        return { rows: [], rowCount: 1 };
       }
       if (s.startsWith('SELECT account_status FROM public.profiles')) {
         return { rows: [state.profile], rowCount: 1 };
@@ -317,9 +357,16 @@ test('Trading router allows unverified KYC buy/sell/convert quote & atomic execu
         const found = state.pairs.find((p) => p.symbol === sym);
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
       }
-      if (s.includes('FROM public.trading_pairs WHERE base_asset = ANY')) {
+      if (
+        s.includes('FROM public.trading_pairs WHERE (base_asset = ANY') ||
+        s.includes('FROM public.trading_pairs WHERE base_asset = ANY')
+      ) {
         const syms = (params[0] as string[]) ?? [];
-        const rows = state.pairs.filter((p) => syms.includes(p.base_asset) && p.quote_asset === 'USDT');
+        const rows = state.pairs.filter(
+          (p) =>
+            (syms.includes(p.base_asset) && p.quote_asset === 'USDT') ||
+            (syms.includes(p.base_asset) && syms.includes(p.quote_asset))
+        );
         return { rows, rowCount: rows.length };
       }
       if (s.includes('FROM public.trading_pairs') && s.includes('LIMIT 1')) {
@@ -382,11 +429,15 @@ test('Trading router allows unverified KYC buy/sell/convert quote & atomic execu
               side: 'convert',
               from_asset: params[3],
               to_asset: params[4],
-              raw_market_price: params[5],
-              customer_execution_price: params[6],
-              spread_bps: params[7],
-              fee_rate: params[8],
-              source_name: params[9],
+              requested_amount: params[5],
+              quoted_receive_amount: params[6],
+              quoted_fee_amount: params[7],
+              quoted_usd_equivalent: params[8],
+              raw_market_price: params[9],
+              customer_execution_price: params[10],
+              spread_bps: params[11],
+              fee_rate: params[12],
+              source_name: params[13],
               status: 'ACTIVE',
               expires_at: new Date(Date.now() + 60_000).toISOString(),
               created_at: new Date().toISOString(),
@@ -399,11 +450,15 @@ test('Trading router allows unverified KYC buy/sell/convert quote & atomic execu
               side: params[3],
               from_asset: params[4],
               to_asset: params[5],
-              raw_market_price: params[6],
-              customer_execution_price: params[7],
-              spread_bps: params[8],
-              fee_rate: params[9],
-              source_name: params[10],
+              requested_amount: params[6],
+              quoted_receive_amount: params[7],
+              quoted_fee_amount: params[8],
+              quoted_usd_equivalent: params[9],
+              raw_market_price: params[10],
+              customer_execution_price: params[11],
+              spread_bps: params[12],
+              fee_rate: params[13],
+              source_name: params[14],
               status: 'ACTIVE',
               expires_at: new Date(Date.now() + 60_000).toISOString(),
               created_at: new Date().toISOString(),
@@ -426,15 +481,37 @@ test('Trading router allows unverified KYC buy/sell/convert quote & atomic execu
         const found = state.trades.find((t) => t.order_id === ordId);
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
       }
-      if (s.startsWith(`UPDATE public.price_quotes SET status = 'CONSUMED'`)) {
+      if (s.includes('FROM public.price_quotes WHERE id = $1 AND user_id = $2 FOR UPDATE')) {
         const qId = String(params[0] ?? '');
         const uId = String(params[1] ?? '');
         const q = state.quotes.get(qId);
-        if (!q || q.user_id !== uId || q.status !== 'ACTIVE') {
+        if (!q || q.user_id !== uId) {
+          return { rows: [], rowCount: 0 };
+        }
+        return {
+          rows: [
+            {
+              ...q,
+              is_expired: new Date(String(q.expires_at)).getTime() <= Date.now(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (s.startsWith(`UPDATE public.price_quotes SET status = 'CONSUMED'`)) {
+        const qId = String(params[0] ?? '');
+        const q = state.quotes.get(qId);
+        if (!q || q.status !== 'ACTIVE' || new Date(String(q.expires_at)).getTime() <= Date.now()) {
           return { rows: [], rowCount: 0 };
         }
         q.status = 'CONSUMED';
         return { rows: [q], rowCount: 1 };
+      }
+      if (s.startsWith(`UPDATE public.price_quotes SET status = 'EXPIRED'`)) {
+        const qId = String(params[0] ?? '');
+        const q = state.quotes.get(qId);
+        if (q && q.status === 'ACTIVE') q.status = 'EXPIRED';
+        return { rows: [], rowCount: q ? 1 : 0 };
       }
       if (s.startsWith('SELECT status, expires_at::text')) {
         const q = state.quotes.get(String(params[0] ?? ''));
@@ -699,6 +776,14 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
     walletAvailable: '1000',
     walletReserved: '0',
     withdrawals: new Map<string, Record<string, unknown>>(),
+    idempotencyRecords: [] as Array<{
+      scope: string;
+      actor_id: string;
+      idempotency_key: string;
+      request_hash: string;
+      response_status: number;
+      response_body: Record<string, unknown>;
+    }>,
   };
 
   const mockClient = {
@@ -707,8 +792,25 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
       if (s === 'BEGIN' || s === 'COMMIT' || s === 'ROLLBACK') {
         return { rows: [], rowCount: 0 };
       }
-      if (s.includes('acquire_user_account_lock')) {
+      if (s.includes('acquire_user_account_lock') || s.includes('pg_advisory_xact_lock')) {
         return { rows: [{ acquire_user_account_lock: null }], rowCount: 1 };
+      }
+      if (s.includes('FROM public.payment_idempotency_records')) {
+        const found = state.idempotencyRecords.find(
+          (r) => r.scope === params[0] && r.idempotency_key === params[1]
+        );
+        return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+      }
+      if (s.startsWith('INSERT INTO public.payment_idempotency_records')) {
+        state.idempotencyRecords.push({
+          scope: String(params[0]),
+          actor_id: String(params[1]),
+          idempotency_key: String(params[2]),
+          request_hash: String(params[3]),
+          response_status: Number(params[4]),
+          response_body: JSON.parse(String(params[5])),
+        });
+        return { rows: [], rowCount: 1 };
       }
       if (s.startsWith('SELECT * FROM public.withdrawals WHERE idempotency_key')) {
         const key = String(params[0] ?? '');
@@ -872,6 +974,7 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
         destinationAddress: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
         grossAmount: 100,
         currentPassword: 'CorrectPass123!',
+        idempotencyKey: 'wd-blocked-1',
       }),
     });
     assert.equal(blockedRes.status, 403);
@@ -908,6 +1011,7 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
     // 3. Customer cancellation releases reserve back to available
     const cancelRes = await fetch(`${baseUrl}/api/withdrawals/${created.data.id}/cancel`, {
       method: 'POST',
+      headers: { 'Idempotency-Key': 'wd-cancel-1' },
     });
     assert.equal(cancelRes.status, 200);
     const cancelled = (await cancelRes.json()) as { ok: boolean; data: { status: string } };

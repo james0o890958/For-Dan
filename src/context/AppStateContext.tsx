@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   INITIAL_ASSETS,
   INITIAL_AUDIT_LOGS,
@@ -31,7 +31,12 @@ import {
   type SpotTradeInput,
   type WithdrawalRequestInput,
 } from '../services/platformService';
-import { exchangeApi, type ExecuteQuotePayload, type InventoryMovementRecord } from '../services/exchangeApi';
+import {
+  exchangeApi,
+  type ApiResult,
+  type ExecuteQuotePayload,
+  type InventoryMovementRecord,
+} from '../services/exchangeApi';
 import {
   INITIAL_PROVIDER_HEALTH,
   unconfiguredCustodyProvider,
@@ -308,6 +313,10 @@ interface AppStateContextValue {
     note: string;
     tradingEnabled?: boolean;
     minThreshold?: number;
+    idempotencyKey?: string;
+    approvalRequestId?: string;
+    fundingRecordId?: string;
+    reconciliationRunId?: string;
   }) => Promise<ActionResult>;
   updateAsset: (assetId: string, updates: { isEnabled: boolean; name: string; description: string }) => Promise<ActionResult>;
   updateTradingPair: (
@@ -359,6 +368,65 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [backendMode, setBackendMode] = useState<boolean>(false);
   const [backendSyncing, setBackendSyncing] = useState<boolean>(false);
   const [backendSyncError, setBackendSyncError] = useState<string | null>(null);
+
+  const pendingIdempotencyKeysRef = useRef<Map<string, { sig: string; key: string }>>(new Map());
+  const inFlightFinancialOpsRef = useRef<Map<string, Promise<ApiResult<unknown>>>>(new Map());
+
+  const createFreshIdempotencyKey = (prefix: string): string => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  };
+
+  const runIdempotentApiCall = <T,>(
+    slotKey: string,
+    payloadSig: string,
+    explicitKey: string | undefined,
+    prefix: string,
+    runner: (idempotencyKey: string) => Promise<ApiResult<T>>
+  ): Promise<ApiResult<T>> => {
+    const inFlightKey = `${slotKey}::${payloadSig}`;
+    const existingInFlight = inFlightFinancialOpsRef.current.get(inFlightKey);
+    if (existingInFlight) {
+      return existingInFlight as Promise<ApiResult<T>>;
+    }
+
+    let keyToUse = explicitKey?.trim() || '';
+    if (!keyToUse) {
+      const cached = pendingIdempotencyKeysRef.current.get(slotKey);
+      if (cached && cached.sig === payloadSig) {
+        keyToUse = cached.key;
+      } else {
+        keyToUse = createFreshIdempotencyKey(prefix);
+        pendingIdempotencyKeysRef.current.set(slotKey, { sig: payloadSig, key: keyToUse });
+      }
+    }
+
+    const promise = (async () => {
+      try {
+        const res = await runner(keyToUse);
+        const shouldClear =
+          res.ok ||
+          (res.status >= 400 &&
+            res.status < 500 &&
+            res.status !== 408 &&
+            res.status !== 429);
+        if (shouldClear && !explicitKey?.trim()) {
+          const current = pendingIdempotencyKeysRef.current.get(slotKey);
+          if (current?.key === keyToUse) {
+            pendingIdempotencyKeysRef.current.delete(slotKey);
+          }
+        }
+        return res;
+      } finally {
+        inFlightFinancialOpsRef.current.delete(inFlightKey);
+      }
+    })();
+
+    inFlightFinancialOpsRef.current.set(inFlightKey, promise as Promise<ApiResult<unknown>>);
+    return promise;
+  };
   const [profiles, setProfiles] = useState<Profile[]>(INITIAL_PROFILES);
   const [userRoles, setUserRoles] = useState<UserRoleRecord[]>(INITIAL_USER_ROLES);
   const [assets, setAssets] = useState<Asset[]>(INITIAL_ASSETS);
@@ -1609,7 +1677,23 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
 
     if (backendMode) {
-      const apiRes = await exchangeApi.submitDeposit(payload);
+      const sig = JSON.stringify({
+        assetSymbol: payload.assetSymbol.trim().toUpperCase(),
+        networkCode: payload.networkCode.trim().toUpperCase(),
+        amount: Number(payload.amount),
+        txHash: payload.txHash.trim(),
+      });
+      const apiRes = await runIdempotentApiCall(
+        'deposit_submit',
+        sig,
+        undefined,
+        'dep',
+        (idempotencyKey) =>
+          exchangeApi.submitDeposit({
+            ...payload,
+            idempotencyKey,
+          })
+      );
       if (!apiRes.ok || !apiRes.data) {
         return { ok: false, message: apiRes.message };
       }
@@ -1792,16 +1876,30 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!currentProfile) return { ok: false, message: 'Please sign in first.' };
 
     if (backendMode) {
-      const apiRes = await exchangeApi.submitWithdrawalRequest({
-        assetSymbol: input.assetSymbol,
-        networkCode: input.networkCode,
-        destinationAddress: input.destinationAddress,
-        memoOrTag: input.memoOrTag,
-        grossAmount: input.grossAmount,
-        twoFactorCode: input.twoFactorCode,
-        currentPassword: input.currentPassword,
-        idempotencyKey: exchangeService.generateId('wd'),
+      const sig = JSON.stringify({
+        assetSymbol: input.assetSymbol.trim().toUpperCase(),
+        networkCode: input.networkCode.trim().toUpperCase(),
+        destinationAddress: input.destinationAddress.trim(),
+        memoOrTag: input.memoOrTag?.trim() ?? '',
+        grossAmount: Number(input.grossAmount),
       });
+      const apiRes = await runIdempotentApiCall(
+        'withdrawal_submit',
+        sig,
+        undefined,
+        'wd',
+        (idempotencyKey) =>
+          exchangeApi.submitWithdrawalRequest({
+            assetSymbol: input.assetSymbol,
+            networkCode: input.networkCode,
+            destinationAddress: input.destinationAddress,
+            memoOrTag: input.memoOrTag,
+            grossAmount: input.grossAmount,
+            twoFactorCode: input.twoFactorCode,
+            currentPassword: input.currentPassword,
+            idempotencyKey,
+          })
+      );
       if (!apiRes.ok || !apiRes.data) {
         return { ok: false, code: apiRes.code, message: apiRes.message };
       }
@@ -1931,7 +2029,13 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!currentProfile) return { ok: false, message: 'Authentication required.' };
 
     if (backendMode) {
-      const apiRes = await exchangeApi.cancelWithdrawalRequest(withdrawalId);
+      const apiRes = await runIdempotentApiCall(
+        `withdrawal_cancel:${withdrawalId}`,
+        withdrawalId,
+        undefined,
+        'wdcancel',
+        (idempotencyKey) => exchangeApi.cancelWithdrawalRequest(withdrawalId, idempotencyKey)
+      );
       if (!apiRes.ok) {
         return { ok: false, message: apiRes.message };
       }
@@ -1995,12 +2099,19 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!backendMode) {
       return { ok: false, message: 'Sign in with an active account to execute trades.' };
     }
-    const idem = input.idempotencyKey?.trim() || exchangeService.generateId('exec');
-    const apiRes = await exchangeApi.executeTradingQuote({
-      quoteId: input.quoteId,
-      amount: input.amount,
-      idempotencyKey: idem,
-    });
+    const sig = JSON.stringify({ quoteId: input.quoteId, amount: Number(input.amount) });
+    const apiRes = await runIdempotentApiCall(
+      `trading_execute:${input.quoteId}`,
+      sig,
+      input.idempotencyKey,
+      'exec',
+      (idempotencyKey) =>
+        exchangeApi.executeTradingQuote({
+          quoteId: input.quoteId,
+          amount: input.amount,
+          idempotencyKey,
+        })
+    );
     if (!apiRes.ok || !apiRes.data) {
       return { ok: false, message: apiRes.message };
     }
@@ -2133,7 +2244,24 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     if (backendMode) {
-      const apiRes = await exchangeApi.createPurchaseOrder(input);
+      const sig = JSON.stringify({
+        pairSymbol: input.pairSymbol,
+        orderType: input.orderType,
+        requestedQuoteAmount: Number(input.requestedQuoteAmount),
+        limitPrice: input.limitPrice ?? null,
+        receivingAddressId: input.receivingAddressId,
+      });
+      const apiRes = await runIdempotentApiCall(
+        'mpo_create',
+        sig,
+        undefined,
+        'mpo',
+        (idempotencyKey) =>
+          exchangeApi.createPurchaseOrder({
+            ...input,
+            idempotencyKey,
+          })
+      );
       if (!apiRes.ok || !apiRes.data) {
         return { ok: false, message: apiRes.message };
       }
@@ -2217,11 +2345,25 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     if (backendMode) {
-      const apiRes = await exchangeApi.submitPurchasePayment(input.orderId, {
-        paymentTxHash: input.paymentTxHash,
-        actualAmountSent: input.actualAmountSent,
-        paymentNote: input.paymentNote,
+      const sig = JSON.stringify({
+        orderId: input.orderId,
+        paymentTxHash: input.paymentTxHash.trim(),
+        actualAmountSent: Number(input.actualAmountSent),
+        paymentNote: input.paymentNote?.trim() ?? '',
       });
+      const apiRes = await runIdempotentApiCall(
+        `mpo_payment:${input.orderId}`,
+        sig,
+        undefined,
+        'mpopay',
+        (idempotencyKey) =>
+          exchangeApi.submitPurchasePayment(input.orderId, {
+            paymentTxHash: input.paymentTxHash,
+            actualAmountSent: input.actualAmountSent,
+            paymentNote: input.paymentNote,
+            idempotencyKey,
+          })
+      );
       if (!apiRes.ok || !apiRes.data) {
         return { ok: false, message: apiRes.message };
       }
@@ -2284,7 +2426,14 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!currentProfile) return { ok: false, message: 'Authentication required.' };
 
     if (backendMode) {
-      const apiRes = await exchangeApi.cancelPurchaseOrder(orderId, reason);
+      const sig = JSON.stringify({ orderId, reason: reason?.trim() ?? '' });
+      const apiRes = await runIdempotentApiCall(
+        `mpo_cancel:${orderId}`,
+        sig,
+        undefined,
+        'mpocancel',
+        (idempotencyKey) => exchangeApi.cancelPurchaseOrder(orderId, reason, idempotencyKey)
+      );
       if (!apiRes.ok || !apiRes.data) {
         return { ok: false, message: apiRes.message };
       }
@@ -2475,13 +2624,29 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     if (backendMode) {
-      const apiRes = await exchangeApi.reviewManualPurchaseOrder(input.orderId, {
+      const sig = JSON.stringify({
+        orderId: input.orderId,
         targetStatus: input.targetStatus,
-        checklist: input.checklist,
-        adminRemark: input.adminRemark,
-        rejectionReason: input.rejectionReason,
-        expectedVersion: input.expectedVersion,
+        checklist: input.checklist ?? null,
+        adminRemark: input.adminRemark ?? '',
+        rejectionReason: input.rejectionReason ?? '',
+        expectedVersion: input.expectedVersion ?? null,
       });
+      const apiRes = await runIdempotentApiCall(
+        `mpo_review:${input.orderId}`,
+        sig,
+        undefined,
+        'mporev',
+        (idempotencyKey) =>
+          exchangeApi.reviewManualPurchaseOrder(input.orderId, {
+            targetStatus: input.targetStatus,
+            checklist: input.checklist,
+            adminRemark: input.adminRemark,
+            rejectionReason: input.rejectionReason,
+            expectedVersion: input.expectedVersion,
+            idempotencyKey,
+          })
+      );
       if (!apiRes.ok || !apiRes.data) {
         await refreshAccountData();
         return { ok: false, message: apiRes.message };
@@ -2574,12 +2739,27 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     if (backendMode) {
-      const apiRes = await exchangeApi.fulfilManualPurchaseOrder(input.orderId, {
-        finalCryptoAmount: input.finalCryptoAmount,
-        finalFeeUsdt: input.finalFeeUsdt,
-        adminRemark: input.adminRemark,
-        expectedVersion: input.expectedVersion,
+      const sig = JSON.stringify({
+        orderId: input.orderId,
+        finalCryptoAmount: input.finalCryptoAmount ?? null,
+        finalFeeUsdt: input.finalFeeUsdt ?? null,
+        adminRemark: input.adminRemark ?? '',
+        expectedVersion: input.expectedVersion ?? null,
       });
+      const apiRes = await runIdempotentApiCall(
+        `mpo_fulfil:${input.orderId}`,
+        sig,
+        undefined,
+        'mpofulfil',
+        (idempotencyKey) =>
+          exchangeApi.fulfilManualPurchaseOrder(input.orderId, {
+            finalCryptoAmount: input.finalCryptoAmount,
+            finalFeeUsdt: input.finalFeeUsdt,
+            adminRemark: input.adminRemark,
+            expectedVersion: input.expectedVersion,
+            idempotencyKey,
+          })
+      );
       if (!apiRes.ok || !apiRes.data) {
         await refreshAccountData();
         return { ok: false, message: apiRes.message };
@@ -2776,7 +2956,15 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!isAdmin || !currentUserId) return { ok: false, message: 'Admin permission required.' };
 
     if (backendMode) {
-      const apiRes = await exchangeApi.confirmDepositFinality(depositId, confirmations);
+      const sig = JSON.stringify({ depositId, confirmations: confirmations ?? null });
+      const apiRes = await runIdempotentApiCall(
+        `dep_finality:${depositId}`,
+        sig,
+        undefined,
+        'depfin',
+        (idempotencyKey) =>
+          exchangeApi.confirmDepositFinality(depositId, confirmations, idempotencyKey)
+      );
       if (!apiRes.ok || !apiRes.data) {
         await refreshAccountData();
         return { ok: false, message: apiRes.message };
@@ -2832,7 +3020,15 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!isAdmin || !currentUserId) return { ok: false, message: 'Admin permission required.' };
 
     if (backendMode) {
-      const apiRes = await exchangeApi.reviewDeposit(depositId, decision, adminNote);
+      const sig = JSON.stringify({ depositId, decision, adminNote });
+      const apiRes = await runIdempotentApiCall(
+        `dep_review:${depositId}`,
+        sig,
+        undefined,
+        'deprev',
+        (idempotencyKey) =>
+          exchangeApi.reviewDeposit(depositId, decision, adminNote, idempotencyKey)
+      );
       if (!apiRes.ok || !apiRes.data) {
         await refreshAccountData();
         return { ok: false, message: apiRes.message };
@@ -2929,7 +3125,15 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     if (backendMode) {
-      const apiRes = await exchangeApi.reviewAdminWithdrawal(withdrawalId, decision, note);
+      const sig = JSON.stringify({ withdrawalId, decision, note });
+      const apiRes = await runIdempotentApiCall(
+        `wd_review:${withdrawalId}`,
+        sig,
+        undefined,
+        'wdrev',
+        (idempotencyKey) =>
+          exchangeApi.reviewAdminWithdrawal(withdrawalId, decision, note, idempotencyKey)
+      );
       if (!apiRes.ok || !apiRes.data) {
         await refreshAccountData();
         return { ok: false, message: apiRes.message };
@@ -3062,7 +3266,15 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
 
     if (backendMode) {
-      const apiRes = await exchangeApi.refundAdminWithdrawal(withdrawalId, reason);
+      const sig = JSON.stringify({ withdrawalId, reason });
+      const apiRes = await runIdempotentApiCall(
+        `wd_refund:${withdrawalId}`,
+        sig,
+        undefined,
+        'wdref',
+        (idempotencyKey) =>
+          exchangeApi.refundAdminWithdrawal(withdrawalId, reason, idempotencyKey)
+      );
       if (!apiRes.ok) {
         await refreshAccountData();
         return { ok: false, message: apiRes.message };
@@ -3157,15 +3369,40 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     if (backendMode) {
-      const apiRes = await exchangeApi.postAdminAdjustment({
+      const note = `${input.sourceAccount.trim()}${input.reversalOfTxId?.trim() ? ` [ref ${input.reversalOfTxId.trim()}]` : ''}: ${input.summaryNote.trim()}`;
+      const sig = JSON.stringify({
         userId: customer.id,
         assetSymbol: input.assetSymbol,
         direction: input.direction,
         amount: input.amount,
         reasonCode: input.reasonCode.trim(),
-        note: `${input.sourceAccount.trim()}${input.reversalOfTxId?.trim() ? ` [ref ${input.reversalOfTxId.trim()}]` : ''}: ${input.summaryNote.trim()}`,
+        sourceAccount: input.sourceAccount.trim(),
+        reversalOfTxId: input.reversalOfTxId?.trim() || null,
+        note,
       });
+      const apiRes = await runIdempotentApiCall(
+        `admin_adjustment:${customer.id}`,
+        sig,
+        input.idempotencyKey,
+        'adj',
+        (idempotencyKey) =>
+          exchangeApi.postAdminAdjustment({
+            userId: customer.id,
+            assetSymbol: input.assetSymbol,
+            direction: input.direction,
+            amount: input.amount,
+            reasonCode: input.reasonCode.trim(),
+            sourceAccount: input.sourceAccount.trim(),
+            reversalOfTxId: input.reversalOfTxId?.trim() || undefined,
+            approvalRequestId: input.approvalRequestId?.trim() || undefined,
+            fundingRecordId: input.fundingRecordId?.trim() || undefined,
+            reconciliationRunId: input.reconciliationRunId?.trim() || undefined,
+            idempotencyKey,
+            note,
+          })
+      );
       if (!apiRes.ok) {
+        await refreshAccountData();
         return { ok: false, message: apiRes.message };
       }
       await refreshAccountData();
@@ -3259,13 +3496,39 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     note: string;
     tradingEnabled?: boolean;
     minThreshold?: number;
+    idempotencyKey?: string;
+    approvalRequestId?: string;
+    fundingRecordId?: string;
+    reconciliationRunId?: string;
   }): Promise<ActionResult> => {
     if (!isAdmin) return { ok: false, message: 'Admin permission required.' };
     if (!backendMode) {
       return { ok: false, message: 'Sign in with an administrator account connected to PostgreSQL to adjust inventory.' };
     }
-    const apiRes = await exchangeApi.adjustCompanyInventory(input);
+    const sig = JSON.stringify({
+      assetSymbol: input.assetSymbol,
+      direction: input.direction,
+      amount: input.amount ?? null,
+      note: input.note,
+      tradingEnabled: input.tradingEnabled ?? null,
+      minThreshold: input.minThreshold ?? null,
+      approvalRequestId: input.approvalRequestId ?? null,
+      fundingRecordId: input.fundingRecordId ?? null,
+      reconciliationRunId: input.reconciliationRunId ?? null,
+    });
+    const apiRes = await runIdempotentApiCall(
+      `inv_adjust:${input.assetSymbol}`,
+      sig,
+      input.idempotencyKey,
+      'inv',
+      (idempotencyKey) =>
+        exchangeApi.adjustCompanyInventory({
+          ...input,
+          idempotencyKey,
+        })
+    );
     if (!apiRes.ok) {
+      await refreshAccountData();
       return { ok: false, message: apiRes.message };
     }
     await refreshAccountData();
@@ -3561,8 +3824,17 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!backendMode) {
       return { ok: false, message: 'Sign in with an administrator account to review referrals.' };
     }
-    const apiRes = await exchangeApi.decideReferral(referralId, { action, note });
+    const sig = JSON.stringify({ referralId, action, note: note ?? '' });
+    const apiRes = await runIdempotentApiCall(
+      `referral_decision:${referralId}`,
+      sig,
+      undefined,
+      'refdec',
+      (idempotencyKey) =>
+        exchangeApi.decideReferral(referralId, { action, note, idempotencyKey })
+    );
     if (!apiRes.ok) {
+      await refreshAccountData();
       return { ok: false, message: apiRes.message };
     }
     await refreshAccountData();

@@ -279,6 +279,9 @@ test('Phase 1 (006): passes structural SQL validation, ordering after 005, and s
     '009_manual_crypto_purchases.sql',
     '010_simplified_platform_upgrade.sql',
     '011_email_verification_and_auth_security.sql',
+    '012_password_resets.sql',
+    '013_phase1_financial_controls.sql',
+    '014_payment_idempotency_controls.sql',
   ]);
 
   for (const fn of [
@@ -728,4 +731,32 @@ test('Email Verification & Auth Security (011) [STATIC SQL]: validates auth_emai
     m011,
     /REVOKE ALL ON FUNCTION public\.close_customer_account\(UUID, BOOLEAN\) FROM PUBLIC, anon, authenticated;/i
   );
+});
+
+test('Phase 1 Financial Controls (013) [STATIC SQL]: validates price_quotes binding columns and unique funding/reversal partial indexes', async () => {
+  const m013 = await readMigration('013_phase1_financial_controls.sql');
+  assert.ok(m013.trim().length > 0, '013_phase1_financial_controls.sql must not be empty');
+  checkBalancedDelimiters(m013);
+
+  assert.match(m013, /ALTER TABLE public\.price_quotes/i);
+  assert.match(m013, /ADD COLUMN IF NOT EXISTS requested_amount NUMERIC\(36, 18\)/i);
+  assert.match(m013, /ADD COLUMN IF NOT EXISTS quoted_receive_amount NUMERIC\(36, 18\)/i);
+  assert.match(m013, /ADD COLUMN IF NOT EXISTS quoted_fee_amount NUMERIC\(36, 18\)/i);
+  assert.match(m013, /ADD COLUMN IF NOT EXISTS quoted_usd_equivalent NUMERIC\(36, 18\)/i);
+  assert.match(m013, /CREATE UNIQUE INDEX IF NOT EXISTS uq_inventory_movements_funding_credit/i);
+  assert.match(m013, /CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_transactions_reversal_of_tx/i);
+  assert.match(m013, /CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_transactions_treasury_funding_source/i);
+});
+
+test('Migration 014 (payment idempotency controls): enforces unique (scope, idempotency_key), RLS, and deposits idempotency index', async () => {
+  const m014 = await readMigration('014_payment_idempotency_controls.sql');
+  assert.ok(m014.trim().length > 0, '014_payment_idempotency_controls.sql must not be empty');
+  checkBalancedDelimiters(m014);
+
+  assert.match(m014, /CREATE TABLE IF NOT EXISTS public\.payment_idempotency_records/i);
+  assert.match(m014, /CONSTRAINT uq_payment_idempotency_scope_key UNIQUE \(scope, idempotency_key\)/i);
+  assert.match(m014, /ALTER TABLE public\.payment_idempotency_records ENABLE ROW LEVEL SECURITY;/i);
+  assert.match(m014, /REVOKE ALL ON TABLE public\.payment_idempotency_records FROM PUBLIC, anon, authenticated;/i);
+  assert.match(m014, /ALTER TABLE public\.deposits\s+ADD COLUMN IF NOT EXISTS idempotency_key TEXT;/i);
+  assert.match(m014, /CREATE UNIQUE INDEX IF NOT EXISTS uq_deposits_idempotency_key/i);
 });

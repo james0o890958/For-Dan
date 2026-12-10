@@ -195,6 +195,7 @@ export const ConfirmDialog: React.FC<{
   details?: { label: string; value: string }[];
   confirmLabel?: string;
   confirmTone?: 'primary' | 'danger';
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }> = ({
@@ -204,6 +205,7 @@ export const ConfirmDialog: React.FC<{
   details,
   confirmLabel = 'Confirm',
   confirmTone = 'primary',
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }) => {
@@ -223,9 +225,10 @@ export const ConfirmDialog: React.FC<{
           </h2>
           <button
             type="button"
+            disabled={confirmDisabled}
             onClick={onCancel}
             aria-label="Close confirmation dialog"
-            className="p-1.5 rounded-lg text-[#686D76] hover:text-[#111214] dark:hover:text-white"
+            className="p-1.5 rounded-lg text-[#686D76] hover:text-[#111214] dark:hover:text-white disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
@@ -248,21 +251,23 @@ export const ConfirmDialog: React.FC<{
         <div className="mt-6 flex items-center justify-end gap-3">
           <button
             type="button"
+            disabled={confirmDisabled}
             onClick={onCancel}
-            className="px-4 py-2.5 rounded-full text-sm font-medium bg-[#E8EAEE] dark:bg-[#242528] text-[#111214] dark:text-[#F4F5F7] hover:opacity-90 whitespace-nowrap shrink-0 min-h-[42px]"
+            className="px-4 py-2.5 rounded-full text-sm font-medium bg-[#E8EAEE] dark:bg-[#242528] text-[#111214] dark:text-[#F4F5F7] hover:opacity-90 whitespace-nowrap shrink-0 min-h-[42px] disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="button"
+            disabled={confirmDisabled}
             onClick={onConfirm}
-            className={`px-5 py-2.5 rounded-full text-sm font-semibold text-white whitespace-nowrap shrink-0 min-h-[42px] ${
+            className={`px-5 py-2.5 rounded-full text-sm font-semibold text-white whitespace-nowrap shrink-0 min-h-[42px] disabled:opacity-50 disabled:cursor-not-allowed ${
               confirmTone === 'danger'
                 ? 'bg-[#F0525E] hover:bg-[#dc3f4b]'
                 : 'bg-[#004AE2] hover:bg-[#003ec0]'
             }`}
           >
-            {confirmLabel}
+            {confirmDisabled ? 'Submitting...' : confirmLabel}
           </button>
         </div>
       </div>

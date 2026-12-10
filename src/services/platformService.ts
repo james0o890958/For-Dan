@@ -43,6 +43,10 @@ export interface LedgerAdjustmentInput {
   sourceAccount: string;
   reasonCode: string;
   reversalOfTxId?: string;
+  approvalRequestId?: string;
+  fundingRecordId?: string;
+  reconciliationRunId?: string;
+  idempotencyKey?: string;
   summaryNote: string;
 }
 

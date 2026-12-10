@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
 import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
+import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
 import {
   sendDepositEmail,
   sendTransactionalEmailBestEffort,
@@ -461,6 +462,16 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
     auth,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required for deposit submission.',
+        });
+        return;
+      }
+
       const { assetSymbol, networkCode, amount, txHash } = req.body ?? {};
       const cleanedAsset = typeof assetSymbol === 'string' ? assetSymbol.trim().toUpperCase() : '';
       const cleanedNet = typeof networkCode === 'string' ? networkCode.trim().toUpperCase() : '';
@@ -493,7 +504,20 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
       }
 
       try {
-        const outcome = await runInTx(async (client) => {
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'deposit_submit',
+            actorId: actor.userId,
+            idempotencyKey: idem.key,
+            payload: {
+              assetSymbol: cleanedAsset,
+              networkCode: cleanedNet,
+              amount: parsedAmount,
+              txHash: cleanedHash,
+            },
+            conflictMessage: 'Idempotency key was already used for a different deposit submission.',
+            run: async () => {
           await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
 
           const profileRes = await client.query<{
@@ -611,12 +635,12 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
                id, user_id, asset_symbol, network_code, deposit_address, memo_or_tag,
                tx_hash, log_index, from_address, amount, confirmations, required_confirmations,
                address_verified, network_verified, amount_verified, duplicate_checked,
-               kyt_status, kyt_risk_score, status
+               kyt_status, kyt_risk_score, status, idempotency_key
              ) VALUES (
                $1, $2, $3, $4, $5, $6,
                $7, 0, NULL, $8, 1, $9,
                TRUE, TRUE, TRUE, TRUE,
-               'passed', 10, 'PENDING_ADMIN_REVIEW'
+               'passed', 10, 'PENDING_ADMIN_REVIEW', $10
              )
              RETURNING *`,
             [
@@ -629,6 +653,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
               cleanedHash,
               parsedAmount,
               net.required_confirmations,
+              idem.key,
             ]
           );
           const created = mapDepositRow(insertRes.rows[0]);
@@ -646,10 +671,24 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           return {
             status: 201,
             data: created,
+            responseBody: { ok: true, data: created },
             recipientEmail: profile.email || actor.email,
             recipientName: profile.full_name || actor.fullName,
           } as const;
-        });
+            },
+          })
+        );
+
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+
+        const outcome = idemOutcome.result;
 
         if ('code' in outcome) {
           res.status(outcome.status).json({
@@ -977,6 +1016,16 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
         return;
       }
 
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required.',
+        });
+        return;
+      }
+
       const rawConf = req.body?.confirmations;
       const requestedConf =
         rawConf !== undefined && rawConf !== null ? Number(rawConf) : undefined;
@@ -993,7 +1042,15 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
       }
 
       try {
-        const outcome = await runInTx(async (client) => {
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'deposit_confirm_finality',
+            actorId: actor.userId,
+            idempotencyKey: idem.key,
+            payload: { depositId, confirmations: requestedConf ?? null },
+            conflictMessage: 'Idempotency key was already used for a different deposit finality confirmation.',
+            run: async () => {
           const existingRes = await client.query(
             `SELECT * FROM public.deposits WHERE id = $1 FOR UPDATE`,
             [depositId]
@@ -1040,14 +1097,25 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             ]
           );
 
-          return { status: 200, data: updated } as const;
-        });
+          return { status: 200, responseBody: { ok: true, data: updated } } as const;
+            },
+          })
+        );
 
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        const outcome = idemOutcome.result;
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
-        res.json({ ok: true, data: outcome.data });
+        res.status(outcome.status).json(outcome.responseBody);
       } catch (err) {
         const mapped = classifyPgError(err);
         if (mapped) {
@@ -1072,6 +1140,16 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
         return;
       }
 
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required for deposit review.',
+        });
+        return;
+      }
+
       const { decision, adminNote } = req.body ?? {};
       if (decision !== 'approved' && decision !== 'rejected') {
         res.status(400).json({
@@ -1085,7 +1163,15 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
       const cleanedNote = typeof adminNote === 'string' ? adminNote.trim() : '';
 
       try {
-        const outcome = await runInTx(async (client) => {
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'deposit_review',
+            actorId: actor.userId,
+            idempotencyKey: idem.key,
+            payload: { depositId, decision, adminNote: cleanedNote },
+            conflictMessage: 'Idempotency key was already used for a different deposit review decision.',
+            run: async () => {
           const preRes = await client.query<{ user_id: string }>(
             `SELECT user_id FROM public.deposits WHERE id = $1`,
             [depositId]
@@ -1175,6 +1261,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             return {
               status: 200,
               data: rejected,
+              responseBody: { ok: true, data: rejected },
               emailStatus: 'rejected' as const,
               emailReason: noteToSave,
               recipientEmail: customer?.email ?? null,
@@ -1359,13 +1446,26 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           return {
             status: 200,
             data: credited,
+            responseBody: { ok: true, data: credited },
             emailStatus: 'credited' as const,
             emailReason: null,
             recipientEmail: customer?.email ?? null,
             recipientName: customer?.full_name ?? null,
           } as const;
-        });
+            },
+          })
+        );
 
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+
+        const outcome = idemOutcome.result;
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;

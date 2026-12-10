@@ -15,6 +15,7 @@ export const AdminWithdrawalsPage: React.FC = () => {
 
   const [tab, setTab] = useState<'queue' | 'history'>('queue');
   const [notes, setNotes] = useState<Record<string, string>>({});
+  const [busyWithdrawalId, setBusyWithdrawalId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const profileMap = useMemo(() => new Map(profiles.map((p) => [p.id, p])), [profiles]);
@@ -173,29 +174,41 @@ export const AdminWithdrawalsPage: React.FC = () => {
                         <div className="flex items-center gap-3">
                           <button
                             type="button"
+                            disabled={busyWithdrawalId === w.id}
                             onClick={async () => {
-                              const res = await reviewWithdrawal(
-                                w.id,
-                                'approved',
-                                notes[w.id] ?? ''
-                              );
-                              setFeedback({ ok: res.ok, text: res.message });
+                              setBusyWithdrawalId(w.id);
+                              try {
+                                const res = await reviewWithdrawal(
+                                  w.id,
+                                  'approved',
+                                  notes[w.id] ?? ''
+                                );
+                                setFeedback({ ok: res.ok, text: res.message });
+                              } finally {
+                                setBusyWithdrawalId(null);
+                              }
                             }}
-                            className="flex-1 h-10 rounded-full bg-[#10C478] text-white text-xs font-semibold hover:opacity-95"
+                            className="flex-1 h-10 rounded-full bg-[#10C478] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             Record Approval ({approvedCount}/{w.requiredApprovals})
                           </button>
                           <button
                             type="button"
+                            disabled={busyWithdrawalId === w.id}
                             onClick={async () => {
-                              const res = await reviewWithdrawal(
-                                w.id,
-                                'rejected',
-                                notes[w.id] ?? ''
-                              );
-                              setFeedback({ ok: res.ok, text: res.message });
+                              setBusyWithdrawalId(w.id);
+                              try {
+                                const res = await reviewWithdrawal(
+                                  w.id,
+                                  'rejected',
+                                  notes[w.id] ?? ''
+                                );
+                                setFeedback({ ok: res.ok, text: res.message });
+                              } finally {
+                                setBusyWithdrawalId(null);
+                              }
                             }}
-                            className="flex-1 h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95"
+                            className="flex-1 h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             Reject &amp; Release
                           </button>
@@ -210,14 +223,20 @@ export const AdminWithdrawalsPage: React.FC = () => {
                         </span>
                         <button
                           type="button"
+                          disabled={busyWithdrawalId === w.id}
                           onClick={async () => {
-                            const res = await refundFailedWithdrawal(
-                              w.id,
-                              'Cancelled / refunded before manual external settlement'
-                            );
-                            setFeedback({ ok: res.ok, text: res.message });
+                            setBusyWithdrawalId(w.id);
+                            try {
+                              const res = await refundFailedWithdrawal(
+                                w.id,
+                                'Cancelled / refunded before manual external settlement'
+                              );
+                              setFeedback({ ok: res.ok, text: res.message });
+                            } finally {
+                              setBusyWithdrawalId(null);
+                            }
                           }}
-                          className="px-4 h-10 rounded-full bg-[#E8EAEE] dark:bg-[#242528] text-xs font-semibold"
+                          className="px-4 h-10 rounded-full bg-[#E8EAEE] dark:bg-[#242528] text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Refund Reserve
                         </button>
@@ -240,11 +259,17 @@ export const AdminWithdrawalsPage: React.FC = () => {
                     {(w.status === 'FAILED' || w.status === 'PROCESSING') && (
                       <button
                         type="button"
+                        disabled={busyWithdrawalId === w.id}
                         onClick={async () => {
-                          const res = await refundFailedWithdrawal(w.id, 'Failed settlement refunded');
-                          setFeedback({ ok: res.ok, text: res.message });
+                          setBusyWithdrawalId(w.id);
+                          try {
+                            const res = await refundFailedWithdrawal(w.id, 'Failed settlement refunded');
+                            setFeedback({ ok: res.ok, text: res.message });
+                          } finally {
+                            setBusyWithdrawalId(null);
+                          }
                         }}
-                        className="w-full h-10 rounded-full bg-[#D97706] text-white text-xs font-semibold"
+                        className="w-full h-10 rounded-full bg-[#D97706] text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         Refund Reserved Balance
                       </button>

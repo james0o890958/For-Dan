@@ -66,6 +66,7 @@ export const WalletPage: React.FC<{
   const [depositMethod, setDepositMethod] = useState<'crypto'>('crypto');
   const [depAmountInput, setDepAmountInput] = useState('');
   const [depTxHashInput, setDepTxHashInput] = useState('');
+  const [depSubmitting, setDepSubmitting] = useState(false);
   const [depSubmitFeedback, setDepSubmitFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
@@ -257,17 +258,23 @@ export const WalletPage: React.FC<{
 
   const handleSubmitDepositForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (depSubmitting) return;
     setDepSubmitFeedback(null);
-    const res = await submitDeposit({
-      assetSymbol: depAsset,
-      networkCode: depNetworkCode,
-      amount: Number(depAmountInput),
-      txHash: depTxHashInput,
-    });
-    setDepSubmitFeedback({ ok: res.ok, text: res.message });
-    if (res.ok) {
-      setDepAmountInput('');
-      setDepTxHashInput('');
+    setDepSubmitting(true);
+    try {
+      const res = await submitDeposit({
+        assetSymbol: depAsset,
+        networkCode: depNetworkCode,
+        amount: Number(depAmountInput),
+        txHash: depTxHashInput,
+      });
+      setDepSubmitFeedback({ ok: res.ok, text: res.message });
+      if (res.ok) {
+        setDepAmountInput('');
+        setDepTxHashInput('');
+      }
+    } finally {
+      setDepSubmitting(false);
     }
   };
 
@@ -743,9 +750,10 @@ export const WalletPage: React.FC<{
                     </div>
                     <button
                       type="submit"
-                      className="px-5 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
+                      disabled={depSubmitting}
+                      className="px-5 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
                     >
-                      Submit Deposit for Verification
+                      {depSubmitting ? 'Submitting...' : 'Submit Deposit for Verification'}
                     </button>
                     {depSubmitFeedback && (
                       <p

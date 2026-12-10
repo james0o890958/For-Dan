@@ -462,6 +462,12 @@ test('All four admin roles share identical full backend permissions while custom
   const mockPool = {
     connect: async () => ({
       query: async (sql: string) => {
+        if (
+          sql.includes('pg_advisory_xact_lock') ||
+          sql.includes('payment_idempotency_records')
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
         if (sql.includes('FROM public.profiles WHERE id = $1 LIMIT 1')) {
           return { rows: [{ public_user_id: '555666777', email: 'target@zoomex-one.com' }], rowCount: 1 };
         }
@@ -526,7 +532,7 @@ test('All four admin roles share identical full backend permissions while custom
         // 2. Ledger adjustment (previously super_admin + finance_admin only)
         const adjRes = await fetch(`${baseUrl}/api/admin/adjustments`, {
           method: 'POST',
-          headers,
+          headers: { ...headers, 'Idempotency-Key': `rbac-adj-${role}` },
           body: JSON.stringify({
             userId: targetUserId,
             assetSymbol: 'USDT',
@@ -541,7 +547,7 @@ test('All four admin roles share identical full backend permissions while custom
         // 3. Deposit review approval (previously blocked non-super/finance with 403)
         const depRes = await fetch(`${baseUrl}/api/admin/deposits/${targetUserId}/review`, {
           method: 'POST',
-          headers,
+          headers: { ...headers, 'Idempotency-Key': `rbac-dep-${role}` },
           body: JSON.stringify({ decision: 'approved', adminNote: 'Verified' }),
         });
         assert.equal(depRes.status, 404, `${role} should pass RBAC and reach 404 lookup on deposits review`);
@@ -549,14 +555,14 @@ test('All four admin roles share identical full backend permissions while custom
         // 4. Withdrawal approval & refund (previously restricted)
         const wdRes = await fetch(`${baseUrl}/api/admin/withdrawals/${targetUserId}/review`, {
           method: 'POST',
-          headers,
+          headers: { ...headers, 'Idempotency-Key': `rbac-wd-${role}` },
           body: JSON.stringify({ decision: 'approved', note: 'Approved' }),
         });
         assert.equal(wdRes.status, 404, `${role} should pass RBAC and reach 404 lookup on withdrawal review`);
 
         const refundRes = await fetch(`${baseUrl}/api/admin/withdrawals/${targetUserId}/refund`, {
           method: 'POST',
-          headers,
+          headers: { ...headers, 'Idempotency-Key': `rbac-wd-ref-${role}` },
           body: JSON.stringify({ reason: 'Manual return' }),
         });
         assert.notEqual(refundRes.status, 403, `${role} must not get 403 on withdrawal refund`);

@@ -70,6 +70,7 @@ export const AdminTradesPage: React.FC = () => {
   const [rejectionReasonInput, setRejectionReasonInput] = useState('');
   const [finalCryptoInput, setFinalCryptoInput] = useState('');
   const [finalFeeInput, setFinalFeeInput] = useState('');
+  const [busyOrderAction, setBusyOrderAction] = useState(false);
   const [reviewFeedback, setReviewFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const profileMap = useMemo(() => new Map(profiles.map((p) => [p.id, p])), [profiles]);
@@ -834,17 +835,23 @@ export const AdminTradesPage: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E4E9] dark:border-[#22242A]">
                 <button
                   type="button"
+                  disabled={busyOrderAction}
                   onClick={async () => {
-                    const res = await reviewManualPurchaseOrder({
-                      orderId: selectedPurchaseOrder.id,
-                      targetStatus: 'REJECTED',
-                      adminRemark: adminRemarkInput,
-                      rejectionReason: rejectionReasonInput,
-                      expectedVersion: selectedPurchaseOrder.version,
-                    });
-                    setReviewFeedback({ ok: res.ok, text: res.message });
+                    setBusyOrderAction(true);
+                    try {
+                      const res = await reviewManualPurchaseOrder({
+                        orderId: selectedPurchaseOrder.id,
+                        targetStatus: 'REJECTED',
+                        adminRemark: adminRemarkInput,
+                        rejectionReason: rejectionReasonInput,
+                        expectedVersion: selectedPurchaseOrder.version,
+                      });
+                      setReviewFeedback({ ok: res.ok, text: res.message });
+                    } finally {
+                      setBusyOrderAction(false);
+                    }
                   }}
-                  className="px-4 h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95"
+                  className="px-4 h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   Reject Order
                 </button>
@@ -853,17 +860,23 @@ export const AdminTradesPage: React.FC = () => {
                   {selectedPurchaseOrder.status === 'PAYMENT_SUBMITTED' && (
                     <button
                       type="button"
+                      disabled={busyOrderAction}
                       onClick={async () => {
-                        const res = await reviewManualPurchaseOrder({
-                          orderId: selectedPurchaseOrder.id,
-                          targetStatus: 'UNDER_REVIEW',
-                          checklist: checklistDraft,
-                          adminRemark: adminRemarkInput,
-                          expectedVersion: selectedPurchaseOrder.version,
-                        });
-                        setReviewFeedback({ ok: res.ok, text: res.message });
+                        setBusyOrderAction(true);
+                        try {
+                          const res = await reviewManualPurchaseOrder({
+                            orderId: selectedPurchaseOrder.id,
+                            targetStatus: 'UNDER_REVIEW',
+                            checklist: checklistDraft,
+                            adminRemark: adminRemarkInput,
+                            expectedVersion: selectedPurchaseOrder.version,
+                          });
+                          setReviewFeedback({ ok: res.ok, text: res.message });
+                        } finally {
+                          setBusyOrderAction(false);
+                        }
                       }}
-                      className="px-4 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
+                      className="px-4 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       Move to Under Review
                     </button>
@@ -872,16 +885,21 @@ export const AdminTradesPage: React.FC = () => {
                   {selectedPurchaseOrder.status === 'UNDER_REVIEW' && (
                     <button
                       type="button"
-                      disabled={selectedOrderDuplicateTx}
+                      disabled={selectedOrderDuplicateTx || busyOrderAction}
                       onClick={async () => {
-                        const res = await reviewManualPurchaseOrder({
-                          orderId: selectedPurchaseOrder.id,
-                          targetStatus: 'APPROVED',
-                          checklist: checklistDraft,
-                          adminRemark: adminRemarkInput,
-                          expectedVersion: selectedPurchaseOrder.version,
-                        });
-                        setReviewFeedback({ ok: res.ok, text: res.message });
+                        setBusyOrderAction(true);
+                        try {
+                          const res = await reviewManualPurchaseOrder({
+                            orderId: selectedPurchaseOrder.id,
+                            targetStatus: 'APPROVED',
+                            checklist: checklistDraft,
+                            adminRemark: adminRemarkInput,
+                            expectedVersion: selectedPurchaseOrder.version,
+                          });
+                          setReviewFeedback({ ok: res.ok, text: res.message });
+                        } finally {
+                          setBusyOrderAction(false);
+                        }
                       }}
                       className="px-4 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
                     >
@@ -892,25 +910,30 @@ export const AdminTradesPage: React.FC = () => {
                   {selectedPurchaseOrder.status === 'APPROVED' && (
                     <button
                       type="button"
-                      disabled={!canFulfilRole}
+                      disabled={!canFulfilRole || busyOrderAction}
                       title={
                         canFulfilRole
                           ? 'Atomically credit customer internal wallet ledger'
                           : 'Requires authorized administrator role'
                       }
                       onClick={async () => {
-                        const res = await fulfilManualPurchaseOrder({
-                          orderId: selectedPurchaseOrder.id,
-                          finalCryptoAmount: Number(finalCryptoInput),
-                          finalFeeUsdt: Number(finalFeeInput),
-                          adminRemark: adminRemarkInput,
-                          expectedVersion: selectedPurchaseOrder.version,
-                        });
-                        setReviewFeedback({ ok: res.ok, text: res.message });
+                        setBusyOrderAction(true);
+                        try {
+                          const res = await fulfilManualPurchaseOrder({
+                            orderId: selectedPurchaseOrder.id,
+                            finalCryptoAmount: Number(finalCryptoInput),
+                            finalFeeUsdt: Number(finalFeeInput),
+                            adminRemark: adminRemarkInput,
+                            expectedVersion: selectedPurchaseOrder.version,
+                          });
+                          setReviewFeedback({ ok: res.ok, text: res.message });
+                        } finally {
+                          setBusyOrderAction(false);
+                        }
                       }}
                       className="px-5 h-10 rounded-full bg-[#10C478] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
-                      Fulfil &amp; Credit Customer Wallet
+                      {busyOrderAction ? 'Processing...' : 'Fulfil & Credit Customer Wallet'}
                     </button>
                   )}
                 </div>

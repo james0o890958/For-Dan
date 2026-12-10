@@ -100,11 +100,15 @@ async function apiRequest<T>(
   options?: {
     method?: string;
     body?: unknown;
+    idempotencyKey?: string;
   }
 ): Promise<ApiResult<T>> {
   const headers: Record<string, string> = {};
   if (options?.body !== undefined) {
     headers['Content-Type'] = 'application/json';
+  }
+  if (options?.idempotencyKey?.trim()) {
+    headers['Idempotency-Key'] = options.idempotencyKey.trim();
   }
 
   try {
@@ -256,7 +260,15 @@ export const exchangeApi = {
     networkCode: string;
     amount: number;
     txHash: string;
-  }) => apiRequest<DepositRecord>('/api/deposits', { method: 'POST', body: payload }),
+    idempotencyKey?: string;
+  }) => {
+    const { idempotencyKey, ...body } = payload;
+    return apiRequest<DepositRecord>('/api/deposits', {
+      method: 'POST',
+      body,
+      idempotencyKey,
+    });
+  },
 
   // Customer simplified internal trading & asset conversion
   fetchCustomerOrders: () => apiRequest<SpotOrder[]>('/api/trading/orders'),
@@ -273,7 +285,12 @@ export const exchangeApi = {
     quoteId: string;
     amount: number;
     idempotencyKey: string;
-  }) => apiRequest<ExecuteQuotePayload>('/api/trading/execute', { method: 'POST', body: payload }),
+  }) =>
+    apiRequest<ExecuteQuotePayload>('/api/trading/execute', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey: payload.idempotencyKey,
+    }),
 
   // Customer withdrawals
   fetchCustomerWithdrawals: () => apiRequest<WithdrawalRequest[]>('/api/withdrawals'),
@@ -286,10 +303,16 @@ export const exchangeApi = {
     twoFactorCode?: string;
     currentPassword?: string;
     idempotencyKey?: string;
-  }) => apiRequest<WithdrawalRequest>('/api/withdrawals', { method: 'POST', body: payload }),
-  cancelWithdrawalRequest: (withdrawalId: string) =>
+  }) =>
+    apiRequest<WithdrawalRequest>('/api/withdrawals', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey: payload.idempotencyKey,
+    }),
+  cancelWithdrawalRequest: (withdrawalId: string, idempotencyKey?: string) =>
     apiRequest<WithdrawalRequest>(`/api/withdrawals/${encodeURIComponent(withdrawalId)}/cancel`, {
       method: 'POST',
+      idempotencyKey,
     }),
 
   // Customer & public referrals
@@ -307,23 +330,34 @@ export const exchangeApi = {
     requestedQuoteAmount: number;
     limitPrice?: number | null;
     receivingAddressId: string;
-  }) => apiRequest<ManualPurchaseOrder>('/api/purchase-orders', { method: 'POST', body: payload }),
+    idempotencyKey?: string;
+  }) => {
+    const { idempotencyKey, ...body } = payload;
+    return apiRequest<ManualPurchaseOrder>('/api/purchase-orders', {
+      method: 'POST',
+      body,
+      idempotencyKey,
+    });
+  },
   submitPurchasePayment: (
     orderId: string,
     payload: {
       paymentTxHash: string;
       actualAmountSent: number;
       paymentNote?: string;
+      idempotencyKey?: string;
     }
-  ) =>
-    apiRequest<ManualPurchaseOrder>(
+  ) => {
+    const { idempotencyKey, ...body } = payload;
+    return apiRequest<ManualPurchaseOrder>(
       `/api/purchase-orders/${encodeURIComponent(orderId)}/payment`,
-      { method: 'POST', body: payload }
-    ),
-  cancelPurchaseOrder: (orderId: string, reason?: string) =>
+      { method: 'POST', body, idempotencyKey }
+    );
+  },
+  cancelPurchaseOrder: (orderId: string, reason?: string, idempotencyKey?: string) =>
     apiRequest<ManualPurchaseOrder>(
       `/api/purchase-orders/${encodeURIComponent(orderId)}/cancel`,
-      { method: 'POST', body: { reason } }
+      { method: 'POST', body: { reason }, idempotencyKey }
     ),
 
   // Admin customers, ledger, deposits, inventory & operations
@@ -345,15 +379,25 @@ export const exchangeApi = {
     address: string;
     memoOrTag?: string;
   }) => apiRequest<DepositAddress>('/api/admin/deposits/addresses', { method: 'POST', body: payload }),
-  confirmDepositFinality: (depositId: string, confirmations?: number) =>
+  confirmDepositFinality: (depositId: string, confirmations?: number, idempotencyKey?: string) =>
     apiRequest<DepositRecord>(
       `/api/admin/deposits/${encodeURIComponent(depositId)}/confirm-finality`,
-      { method: 'POST', body: confirmations !== undefined ? { confirmations } : {} }
+      {
+        method: 'POST',
+        body: confirmations !== undefined ? { confirmations } : {},
+        idempotencyKey,
+      }
     ),
-  reviewDeposit: (depositId: string, decision: 'approved' | 'rejected', adminNote: string) =>
+  reviewDeposit: (
+    depositId: string,
+    decision: 'approved' | 'rejected',
+    adminNote: string,
+    idempotencyKey?: string
+  ) =>
     apiRequest<DepositRecord>(`/api/admin/deposits/${encodeURIComponent(depositId)}/review`, {
       method: 'POST',
       body: { decision, adminNote },
+      idempotencyKey,
     }),
 
   // Admin withdrawals
@@ -361,16 +405,17 @@ export const exchangeApi = {
   reviewAdminWithdrawal: (
     withdrawalId: string,
     decision: 'approved' | 'rejected',
-    note: string
+    note: string,
+    idempotencyKey?: string
   ) =>
     apiRequest<WithdrawalRequest>(
       `/api/admin/withdrawals/${encodeURIComponent(withdrawalId)}/review`,
-      { method: 'POST', body: { decision, note } }
+      { method: 'POST', body: { decision, note }, idempotencyKey }
     ),
-  refundAdminWithdrawal: (withdrawalId: string, reason?: string) =>
+  refundAdminWithdrawal: (withdrawalId: string, reason?: string, idempotencyKey?: string) =>
     apiRequest<WithdrawalRequest>(
       `/api/admin/withdrawals/${encodeURIComponent(withdrawalId)}/refund`,
-      { method: 'POST', body: { reason } }
+      { method: 'POST', body: { reason }, idempotencyKey }
     ),
 
   // Admin adjustments, inventory, catalog, customers, KYC, notifications, roles & reconciliation
@@ -381,12 +426,22 @@ export const exchangeApi = {
     amount: number;
     reasonCode: string;
     note: string;
+    idempotencyKey?: string;
+    sourceAccount?: string;
+    reversalOfTxId?: string;
+    approvalRequestId?: string;
+    fundingRecordId?: string;
+    reconciliationRunId?: string;
   }) =>
     apiRequest<{
       transaction: LedgerTransaction;
       entry: LedgerEntry;
       availableAfter: number;
-    }>('/api/admin/adjustments', { method: 'POST', body: payload }),
+    }>('/api/admin/adjustments', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey: payload.idempotencyKey,
+    }),
   adjustCompanyInventory: (payload: {
     assetSymbol: string;
     direction: 'credit' | 'debit' | 'config_only';
@@ -394,7 +449,16 @@ export const exchangeApi = {
     note: string;
     tradingEnabled?: boolean;
     minThreshold?: number;
-  }) => apiRequest<CompanyInventoryItem>('/api/admin/inventory/adjust', { method: 'POST', body: payload }),
+    idempotencyKey?: string;
+    approvalRequestId?: string;
+    fundingRecordId?: string;
+    reconciliationRunId?: string;
+  }) =>
+    apiRequest<CompanyInventoryItem>('/api/admin/inventory/adjust', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey: payload.idempotencyKey,
+    }),
   updateAdminAsset: (assetId: string, patch: Partial<Asset>) =>
     apiRequest<Asset>(`/api/admin/assets/${encodeURIComponent(assetId)}`, {
       method: 'PATCH',
@@ -456,12 +520,15 @@ export const exchangeApi = {
   }) => apiRequest<ReferralSettings>('/api/admin/referrals/settings', { method: 'PATCH', body: payload }),
   decideReferral: (
     referralId: string,
-    payload: { action: 'approve_reward' | 'mark_ineligible'; note?: string }
-  ) =>
-    apiRequest<void>(`/api/admin/referrals/${encodeURIComponent(referralId)}/decision`, {
+    payload: { action: 'approve_reward' | 'mark_ineligible'; note?: string; idempotencyKey?: string }
+  ) => {
+    const { idempotencyKey, ...body } = payload;
+    return apiRequest<void>(`/api/admin/referrals/${encodeURIComponent(referralId)}/decision`, {
       method: 'POST',
-      body: payload,
-    }),
+      body,
+      idempotencyKey,
+    });
+  },
 
   // Admin manual crypto purchases & receiving addresses
   fetchAdminReceivingAddresses: () =>
@@ -494,12 +561,15 @@ export const exchangeApi = {
       adminRemark?: string;
       rejectionReason?: string;
       expectedVersion?: number;
+      idempotencyKey?: string;
     }
-  ) =>
-    apiRequest<ManualPurchaseOrder>(
+  ) => {
+    const { idempotencyKey, ...body } = payload;
+    return apiRequest<ManualPurchaseOrder>(
       `/api/admin/purchase-orders/${encodeURIComponent(orderId)}/review`,
-      { method: 'POST', body: payload }
-    ),
+      { method: 'POST', body, idempotencyKey }
+    );
+  },
   fulfilManualPurchaseOrder: (
     orderId: string,
     payload: {
@@ -507,12 +577,15 @@ export const exchangeApi = {
       finalFeeUsdt?: number;
       adminRemark?: string;
       expectedVersion?: number;
+      idempotencyKey?: string;
     }
-  ) =>
-    apiRequest<ManualPurchaseOrder>(
+  ) => {
+    const { idempotencyKey, ...body } = payload;
+    return apiRequest<ManualPurchaseOrder>(
       `/api/admin/purchase-orders/${encodeURIComponent(orderId)}/fulfil`,
-      { method: 'POST', body: payload }
-    ),
+      { method: 'POST', body, idempotencyKey }
+    );
+  },
 
   // Admin security & login activity
   fetchSecurityProviderStatus: () =>

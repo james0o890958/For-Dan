@@ -5,6 +5,7 @@ import { withTransaction } from '../db';
 import { isAdminRole, requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import { normalizePhoneNumber } from '../services/phone';
+import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
 import { getSupabaseAdminClient, getSupabaseAuthClient } from '../supabase';
 import {
   buildOtpAuthUri,
@@ -28,6 +29,13 @@ import {
   scaledToFixed,
   subScaled,
 } from '../../src/utils/decimalMath';
+import {
+  validateApprovalRequestTransition,
+  validateTreasuryFundingTransition,
+  type ApprovalRequestStatus,
+  type ApprovalRequestType,
+  type TreasuryFundingStatus,
+} from '../treasuryApproval';
 import type {
   AccountStatus,
   AppRole,
@@ -1025,17 +1033,1220 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
     })
   );
 
+  router.get(
+    '/admin/approvals',
+    auth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+      const typeFilter = typeof req.query.requestType === 'string' ? req.query.requestType.trim() : '';
+      const rows = await runInTx(async (client) => {
+        const clauses: string[] = [];
+        const vals: unknown[] = [];
+        if (statusFilter) {
+          vals.push(statusFilter);
+          clauses.push(`status = $${vals.length}`);
+        }
+        if (typeFilter) {
+          vals.push(typeFilter);
+          clauses.push(`request_type = $${vals.length}`);
+        }
+        const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+        const q = await client.query(
+          `SELECT id, request_type, target_table, target_id, payload, reason_code, summary,
+                  status, requested_by, approved_by, approved_at::text AS approved_at,
+                  rejected_by, rejected_at::text AS rejected_at,
+                  executed_by, executed_at::text AS executed_at,
+                  cancelled_by, cancelled_at::text AS cancelled_at,
+                  decision_note, idempotency_key,
+                  created_at::text AS created_at, updated_at::text AS updated_at
+           FROM public.approval_requests
+           ${whereSql}
+           ORDER BY created_at DESC
+           LIMIT 200`,
+          vals
+        );
+        return q.rows.map((r) => ({
+          id: String(r.id),
+          requestType: String(r.request_type) as ApprovalRequestType,
+          targetTable: String(r.target_table),
+          targetId: r.target_id ? String(r.target_id) : null,
+          payload: r.payload,
+          reasonCode: String(r.reason_code),
+          summary: String(r.summary),
+          status: String(r.status) as ApprovalRequestStatus,
+          requestedBy: String(r.requested_by),
+          approvedBy: r.approved_by ? String(r.approved_by) : null,
+          approvedAt: r.approved_at ? toIso(r.approved_at) : null,
+          rejectedBy: r.rejected_by ? String(r.rejected_by) : null,
+          rejectedAt: r.rejected_at ? toIso(r.rejected_at) : null,
+          executedBy: r.executed_by ? String(r.executed_by) : null,
+          executedAt: r.executed_at ? toIso(r.executed_at) : null,
+          cancelledBy: r.cancelled_by ? String(r.cancelled_by) : null,
+          cancelledAt: r.cancelled_at ? toIso(r.cancelled_at) : null,
+          decisionNote: r.decision_note ? String(r.decision_note) : null,
+          idempotencyKey: String(r.idempotency_key),
+          createdAt: toIso(r.created_at),
+          updatedAt: toIso(r.updated_at),
+        }));
+      });
+      res.json({ ok: true, data: rows });
+    })
+  );
+
+  router.post(
+    '/admin/approvals',
+    auth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required.',
+        });
+        return;
+      }
+
+      const { requestType, payload, reasonCode, summary } = req.body ?? {};
+      const cleanedType =
+        requestType === 'manual_balance_adjustment' || requestType === 'inventory_adjustment'
+          ? (requestType as ApprovalRequestType)
+          : null;
+      const cleanedReason = typeof reasonCode === 'string' ? reasonCode.trim() : '';
+      const cleanedSummary = typeof summary === 'string' ? summary.trim() : '';
+      const cleanedIdem = idem.key;
+
+      if (!cleanedType) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'requestType must be manual_balance_adjustment or inventory_adjustment.',
+        });
+        return;
+      }
+      if (!cleanedReason || cleanedSummary.length < 4) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'reasonCode and summary (min 4 chars) are required.',
+        });
+        return;
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Structured payload object is required.' });
+        return;
+      }
+
+      const rawPayload = payload as Record<string, unknown>;
+      let normalizedPayload: Record<string, unknown>;
+      let targetTable: string;
+      let targetId: string;
+
+      if (cleanedType === 'manual_balance_adjustment') {
+        const cleanedUserId = typeof rawPayload.userId === 'string' ? rawPayload.userId.trim() : '';
+        const cleanedAsset = typeof rawPayload.assetSymbol === 'string' ? rawPayload.assetSymbol.trim().toUpperCase() : '';
+        const direction = rawPayload.direction;
+        if (!UUID_REGEX.test(cleanedUserId) || !cleanedAsset || (direction !== 'credit' && direction !== 'debit')) {
+          res.status(400).json({
+            ok: false,
+            code: 'VALIDATION_ERROR',
+            message: 'manual_balance_adjustment payload requires valid userId, assetSymbol, and direction.',
+          });
+          return;
+        }
+        let amtScaled: bigint;
+        try {
+          amtScaled = parseToScaled(rawPayload.amount as string | number);
+        } catch {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Valid positive amount is required.' });
+          return;
+        }
+        if (amtScaled <= 0n) {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Amount must be greater than zero.' });
+          return;
+        }
+        const reversalOfTxId =
+          typeof rawPayload.reversalOfTxId === 'string' && rawPayload.reversalOfTxId.trim()
+            ? rawPayload.reversalOfTxId.trim()
+            : undefined;
+        const fundingRecordId =
+          typeof rawPayload.fundingRecordId === 'string' && rawPayload.fundingRecordId.trim()
+            ? rawPayload.fundingRecordId.trim()
+            : undefined;
+        const reconciliationRunId =
+          typeof rawPayload.reconciliationRunId === 'string' && rawPayload.reconciliationRunId.trim()
+            ? rawPayload.reconciliationRunId.trim()
+            : undefined;
+        const sourceAccount =
+          typeof rawPayload.sourceAccount === 'string' && rawPayload.sourceAccount.trim()
+            ? rawPayload.sourceAccount.trim()
+            : undefined;
+
+        if (reversalOfTxId && !UUID_REGEX.test(reversalOfTxId)) {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'reversalOfTxId must be a valid UUID.' });
+          return;
+        }
+        if (fundingRecordId && !UUID_REGEX.test(fundingRecordId)) {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'fundingRecordId must be a valid UUID.' });
+          return;
+        }
+        if (reconciliationRunId && !UUID_REGEX.test(reconciliationRunId)) {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'reconciliationRunId must be a valid UUID.' });
+          return;
+        }
+        if (
+          direction === 'credit' &&
+          !reversalOfTxId &&
+          !fundingRecordId &&
+          !reconciliationRunId &&
+          sourceAccount !== 'company_inventory_desk'
+        ) {
+          res.status(400).json({
+            ok: false,
+            code: 'UNVERIFIED_FUNDING_SOURCE',
+            message:
+              'Credit adjustment requests must reference a reversalOfTxId, confirmed fundingRecordId, reconciliationRunId, or sourceAccount="company_inventory_desk".',
+          });
+          return;
+        }
+
+        targetTable = 'wallet_balances';
+        targetId = cleanedUserId;
+        normalizedPayload = {
+          userId: cleanedUserId,
+          assetSymbol: cleanedAsset,
+          direction,
+          amount: scaledToFixed(roundScaled(amtScaled, 18), 18),
+          ...(reversalOfTxId ? { reversalOfTxId } : {}),
+          ...(fundingRecordId ? { fundingRecordId } : {}),
+          ...(reconciliationRunId ? { reconciliationRunId } : {}),
+          ...(sourceAccount ? { sourceAccount } : {}),
+        };
+      } else {
+        const cleanedAsset = typeof rawPayload.assetSymbol === 'string' ? rawPayload.assetSymbol.trim().toUpperCase() : '';
+        const direction = rawPayload.direction;
+        if (!cleanedAsset || (direction !== 'credit' && direction !== 'debit')) {
+          res.status(400).json({
+            ok: false,
+            code: 'VALIDATION_ERROR',
+            message: 'inventory_adjustment payload requires assetSymbol and direction (credit or debit).',
+          });
+          return;
+        }
+        let amtScaled: bigint;
+        try {
+          amtScaled = parseToScaled(rawPayload.amount as string | number);
+        } catch {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Valid positive amount is required.' });
+          return;
+        }
+        if (amtScaled <= 0n) {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Amount must be greater than zero.' });
+          return;
+        }
+        const fundingRecordId =
+          typeof rawPayload.fundingRecordId === 'string' && rawPayload.fundingRecordId.trim()
+            ? rawPayload.fundingRecordId.trim()
+            : undefined;
+        const reconciliationRunId =
+          typeof rawPayload.reconciliationRunId === 'string' && rawPayload.reconciliationRunId.trim()
+            ? rawPayload.reconciliationRunId.trim()
+            : undefined;
+
+        if (fundingRecordId && !UUID_REGEX.test(fundingRecordId)) {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'fundingRecordId must be a valid UUID.' });
+          return;
+        }
+        if (reconciliationRunId && !UUID_REGEX.test(reconciliationRunId)) {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'reconciliationRunId must be a valid UUID.' });
+          return;
+        }
+        if (direction === 'credit' && !fundingRecordId && !reconciliationRunId) {
+          res.status(400).json({
+            ok: false,
+            code: 'UNVERIFIED_INVENTORY_FUNDING',
+            message:
+              'Company inventory credit requests require either a confirmed fundingRecordId or a mismatch reconciliationRunId.',
+          });
+          return;
+        }
+
+        targetTable = 'company_inventory';
+        targetId = cleanedAsset;
+        normalizedPayload = {
+          assetSymbol: cleanedAsset,
+          direction,
+          amount: scaledToFixed(roundScaled(amtScaled, 18), 18),
+          ...(fundingRecordId ? { fundingRecordId } : {}),
+          ...(reconciliationRunId ? { reconciliationRunId } : {}),
+        };
+      }
+
+      try {
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'approval_request_create',
+            actorId: actor.userId,
+            idempotencyKey: cleanedIdem,
+            payload: {
+              requestType: cleanedType,
+              reasonCode: cleanedReason,
+              summary: cleanedSummary,
+              payload: normalizedPayload,
+            },
+            conflictMessage: 'Idempotency key already used for a different approval request.',
+            run: async () => {
+              const existingRes = await client.query(
+                `SELECT * FROM public.approval_requests WHERE idempotency_key = $1 LIMIT 1`,
+                [cleanedIdem]
+              );
+              if (existingRes.rows.length > 0) {
+                const ex = existingRes.rows[0];
+                if (
+                  ex.request_type === cleanedType &&
+                  ex.requested_by === actor.userId &&
+                  JSON.stringify(ex.payload) === JSON.stringify(normalizedPayload)
+                ) {
+                  return {
+                    status: 200,
+                    responseBody: {
+                      ok: true,
+                      data: {
+                        id: String(ex.id),
+                        requestType: String(ex.request_type),
+                        targetTable: String(ex.target_table),
+                        targetId: ex.target_id ? String(ex.target_id) : null,
+                        payload: ex.payload,
+                        reasonCode: String(ex.reason_code),
+                        summary: String(ex.summary),
+                        status: String(ex.status),
+                        requestedBy: String(ex.requested_by),
+                        approvedBy: ex.approved_by ? String(ex.approved_by) : null,
+                        executedBy: ex.executed_by ? String(ex.executed_by) : null,
+                        decisionNote: ex.decision_note ? String(ex.decision_note) : null,
+                        idempotencyKey: String(ex.idempotency_key),
+                        createdAt: toIso(ex.created_at),
+                        idempotentReplay: true,
+                      },
+                    },
+                  } as const;
+                }
+                return {
+                  status: 409,
+                  code: 'CONFLICT',
+                  message: 'Idempotency key already used for a different approval request.',
+                } as const;
+              }
+
+              if (cleanedType === 'manual_balance_adjustment') {
+                const pRes = await client.query<{ account_status: AccountStatus }>(
+                  `SELECT account_status FROM public.profiles WHERE id = $1 FOR KEY SHARE`,
+                  [targetId]
+                );
+                if (!pRes.rows[0]) {
+                  return { status: 404, code: 'NOT_FOUND', message: 'Customer account not found.' } as const;
+                }
+                if (pRes.rows[0].account_status === 'closed') {
+                  return { status: 409, code: 'ACCOUNT_CLOSED', message: 'Cannot request adjustment for closed account.' } as const;
+                }
+              }
+
+              const assetRes = await client.query<{ symbol: string }>(
+                `SELECT symbol FROM public.assets WHERE UPPER(symbol) = $1 LIMIT 1`,
+                [normalizedPayload.assetSymbol]
+              );
+              if (!assetRes.rows[0]) {
+                return { status: 400, code: 'VALIDATION_ERROR', message: `Unknown asset ${normalizedPayload.assetSymbol}.` } as const;
+              }
+
+              const ins = await client.query(
+                `INSERT INTO public.approval_requests (
+                   request_type, target_table, target_id, payload, reason_code, summary,
+                   status, requested_by, idempotency_key
+                 ) VALUES ($1, $2, $3, $4::jsonb, $5, $6, 'PENDING_SECOND_APPROVAL', $7, $8)
+                 RETURNING *`,
+                [
+                  cleanedType,
+                  targetTable,
+                  targetId,
+                  JSON.stringify(normalizedPayload),
+                  cleanedReason,
+                  cleanedSummary,
+                  actor.userId,
+                  cleanedIdem,
+                ]
+              );
+
+              await client.query(
+                `INSERT INTO public.admin_audit_logs (
+                   admin_user_id, admin_label, action, affected_user_id, record_type, record_id, details
+                 ) VALUES ($1, $2, 'APPROVAL_REQUEST_CREATED', $3, 'approval_requests', $4, $5)`,
+                [
+                  actor.userId,
+                  `${actor.fullName} (${actor.role})`,
+                  cleanedType === 'manual_balance_adjustment' ? targetId : null,
+                  ins.rows[0].id,
+                  `Requested ${cleanedType} (${cleanedReason}): ${cleanedSummary}`,
+                ]
+              );
+
+              const r = ins.rows[0];
+              return {
+                status: 201,
+                responseBody: {
+                  ok: true,
+                  data: {
+                    id: String(r.id),
+                    requestType: String(r.request_type),
+                    targetTable: String(r.target_table),
+                    targetId: r.target_id ? String(r.target_id) : null,
+                    payload: r.payload,
+                    reasonCode: String(r.reason_code),
+                    summary: String(r.summary),
+                    status: String(r.status),
+                    requestedBy: String(r.requested_by),
+                    approvedBy: r.approved_by ? String(r.approved_by) : null,
+                    executedBy: r.executed_by ? String(r.executed_by) : null,
+                    decisionNote: r.decision_note ? String(r.decision_note) : null,
+                    idempotencyKey: String(r.idempotency_key),
+                    createdAt: toIso(r.created_at),
+                    idempotentReplay: false,
+                  },
+                },
+              } as const;
+            },
+          })
+        );
+
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        const outcome = idemOutcome.result;
+        if ('code' in outcome) {
+          res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+          return;
+        }
+        res.status(outcome.status).json(outcome.responseBody);
+      } catch (err) {
+        const mapped = classifyPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ ok: false, code: mapped.code, message: mapped.message });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.post(
+    '/admin/approvals/:id/decision',
+    auth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const approvalId = req.params.id;
+      if (!UUID_REGEX.test(approvalId)) {
+        res.status(404).json({ ok: false, code: 'NOT_FOUND', message: 'Approval request not found.' });
+        return;
+      }
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required.',
+        });
+        return;
+      }
+
+      const { decision, note } = req.body ?? {};
+      if (decision !== 'APPROVED' && decision !== 'REJECTED' && decision !== 'CANCELLED') {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'decision must be APPROVED, REJECTED, or CANCELLED.',
+        });
+        return;
+      }
+      const cleanNote = typeof note === 'string' && note.trim() ? note.trim() : null;
+
+      try {
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'approval_request_decision',
+            actorId: actor.userId,
+            idempotencyKey: idem.key,
+            payload: { approvalId, decision, note: cleanNote },
+            conflictMessage: 'Idempotency key was already used for a different approval decision.',
+            run: async () => {
+              const curRes = await client.query(
+                `SELECT * FROM public.approval_requests WHERE id = $1 FOR UPDATE`,
+                [approvalId]
+              );
+              const cur = curRes.rows[0];
+              if (!cur) {
+                return { status: 404, code: 'NOT_FOUND', message: 'Approval request not found.' } as const;
+              }
+
+              const previous = {
+                id: String(cur.id),
+                requestType: String(cur.request_type) as ApprovalRequestType,
+                targetTable: String(cur.target_table),
+                targetId: cur.target_id ? String(cur.target_id) : null,
+                payload: cur.payload,
+                reasonCode: String(cur.reason_code),
+                summary: String(cur.summary),
+                requestedBy: String(cur.requested_by),
+                idempotencyKey: String(cur.idempotency_key),
+                status: String(cur.status) as ApprovalRequestStatus,
+                approvedBy: cur.approved_by ? String(cur.approved_by) : null,
+                rejectedBy: cur.rejected_by ? String(cur.rejected_by) : null,
+                executedBy: cur.executed_by ? String(cur.executed_by) : null,
+                cancelledBy: cur.cancelled_by ? String(cur.cancelled_by) : null,
+                decisionNote: cur.decision_note ? String(cur.decision_note) : null,
+              };
+
+              const next = {
+                ...previous,
+                status: decision as ApprovalRequestStatus,
+                approvedBy: decision === 'APPROVED' ? actor.userId : previous.approvedBy,
+                rejectedBy: decision === 'REJECTED' ? actor.userId : previous.rejectedBy,
+                cancelledBy: decision === 'CANCELLED' ? actor.userId : previous.cancelledBy,
+                decisionNote: cleanNote ?? previous.decisionNote,
+              };
+
+              const check = validateApprovalRequestTransition({
+                previous,
+                next,
+                actorUserId: actor.userId,
+                actorRole: actor.role,
+                actorAccountStatus: actor.accountStatus,
+              });
+              if (!check.allowed) {
+                const status =
+                  check.code === 'SELF_APPROVAL_FORBIDDEN_FOR_REQUEST_TYPE' ||
+                  check.code === 'SELF_APPROVAL_REQUIRES_SUPER_ADMIN' ||
+                  check.code === 'UNAUTHORIZED_ROLE' ||
+                  check.code === 'ACTOR_SUSPENDED' ||
+                  check.code === 'CANCELLATION_FORBIDDEN'
+                    ? 403
+                    : check.code === 'DECISION_NOTE_REQUIRED'
+                      ? 400
+                      : 409;
+                return { status, code: check.code, message: check.reason } as const;
+              }
+
+              const upd = await client.query(
+                `UPDATE public.approval_requests
+                 SET status = $2,
+                     approved_by = $3,
+                     approved_at = CASE WHEN $2 = 'APPROVED' THEN NOW() ELSE approved_at END,
+                     rejected_by = $4,
+                     rejected_at = CASE WHEN $2 = 'REJECTED' THEN NOW() ELSE rejected_at END,
+                     cancelled_by = $5,
+                     cancelled_at = CASE WHEN $2 = 'CANCELLED' THEN NOW() ELSE cancelled_at END,
+                     decision_note = $6
+                 WHERE id = $1
+                 RETURNING *`,
+                [
+                  approvalId,
+                  next.status,
+                  next.approvedBy,
+                  next.rejectedBy,
+                  next.cancelledBy,
+                  next.decisionNote,
+                ]
+              );
+
+              await client.query(
+                `INSERT INTO public.admin_audit_logs (
+                   admin_user_id, admin_label, action, record_type, record_id, details
+                 ) VALUES ($1, $2, $3, 'approval_requests', $4, $5)`,
+                [
+                  actor.userId,
+                  `${actor.fullName} (${actor.role})`,
+                  `APPROVAL_REQUEST_${next.status}`,
+                  approvalId,
+                  `${next.status} ${previous.requestType} (${previous.reasonCode})${cleanNote ? `: ${cleanNote}` : ''}`,
+                ]
+              );
+
+              const r = upd.rows[0];
+              return {
+                status: 200,
+                responseBody: {
+                  ok: true,
+                  data: {
+                    id: String(r.id),
+                    requestType: String(r.request_type),
+                    status: String(r.status),
+                    requestedBy: String(r.requested_by),
+                    approvedBy: r.approved_by ? String(r.approved_by) : null,
+                    rejectedBy: r.rejected_by ? String(r.rejected_by) : null,
+                    executedBy: r.executed_by ? String(r.executed_by) : null,
+                    cancelledBy: r.cancelled_by ? String(r.cancelled_by) : null,
+                    decisionNote: r.decision_note ? String(r.decision_note) : null,
+                  },
+                },
+              } as const;
+            },
+          })
+        );
+
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        const outcome = idemOutcome.result;
+        if ('code' in outcome) {
+          res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+          return;
+        }
+        res.status(outcome.status).json(outcome.responseBody);
+      } catch (err) {
+        const mapped = classifyPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ ok: false, code: mapped.code, message: mapped.message });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.get(
+    '/admin/treasury/wallets',
+    auth,
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      const rows = await runInTx(async (client) => {
+        const q = await client.query(
+          `SELECT id, asset_symbol, network_code, wallet_label, wallet_tier,
+                  public_address, memo_or_tag, custody_provider_ref,
+                  last_observed_balance::text AS last_observed_balance,
+                  last_synced_at::text AS last_synced_at,
+                  is_active, created_at::text AS created_at, updated_at::text AS updated_at
+           FROM public.treasury_wallets
+           ORDER BY created_at DESC
+           LIMIT 100`
+        );
+        return q.rows.map((r) => ({
+          id: String(r.id),
+          assetSymbol: String(r.asset_symbol),
+          networkCode: String(r.network_code),
+          walletLabel: String(r.wallet_label),
+          walletTier: String(r.wallet_tier),
+          publicAddress: String(r.public_address),
+          memoOrTag: r.memo_or_tag ? String(r.memo_or_tag) : null,
+          custodyProviderRef: r.custody_provider_ref ? String(r.custody_provider_ref) : null,
+          isActive: Boolean(r.is_active),
+          createdAt: toIso(r.created_at),
+          updatedAt: toIso(r.updated_at),
+        }));
+      });
+      res.json({ ok: true, data: rows });
+    })
+  );
+
+  router.post(
+    '/admin/treasury/wallets',
+    auth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const { assetSymbol, networkCode, walletLabel, walletTier, publicAddress, memoOrTag, custodyProviderRef } =
+        req.body ?? {};
+      const cleanedAsset = typeof assetSymbol === 'string' ? assetSymbol.trim().toUpperCase() : '';
+      const cleanedNet = typeof networkCode === 'string' ? networkCode.trim().toUpperCase() : '';
+      const cleanedLabel = typeof walletLabel === 'string' ? walletLabel.trim() : '';
+      const cleanedTier =
+        walletTier === 'hot' || walletTier === 'warm' || walletTier === 'cold' || walletTier === 'settlement'
+          ? walletTier
+          : null;
+      const cleanedAddr = typeof publicAddress === 'string' ? publicAddress.trim() : '';
+      const cleanedMemo = typeof memoOrTag === 'string' && memoOrTag.trim() ? memoOrTag.trim() : null;
+      const cleanedRef = typeof custodyProviderRef === 'string' && custodyProviderRef.trim() ? custodyProviderRef.trim() : null;
+
+      if (!cleanedAsset || !cleanedNet || !cleanedLabel || !cleanedTier || !cleanedAddr) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'assetSymbol, networkCode, walletLabel, walletTier, and publicAddress are required.',
+        });
+        return;
+      }
+
+      try {
+        const outcome = await runInTx(async (client) => {
+          const netRes = await client.query<{
+            code: string;
+            asset_symbol: string;
+            address_regex: string;
+            memo_required: boolean;
+          }>(
+            `SELECT code, asset_symbol, address_regex, memo_required
+             FROM public.networks
+             WHERE UPPER(code) = $1
+             LIMIT 1`,
+            [cleanedNet]
+          );
+          const net = netRes.rows[0];
+          if (!net || net.asset_symbol !== cleanedAsset) {
+            return {
+              status: 400,
+              code: 'VALIDATION_ERROR',
+              message: `Network ${cleanedNet} is not configured for ${cleanedAsset}.`,
+            } as const;
+          }
+          if (net.memo_required && !cleanedMemo) {
+            return {
+              status: 400,
+              code: 'VALIDATION_ERROR',
+              message: `Memo/tag is required for ${net.code} treasury wallets.`,
+            } as const;
+          }
+          if (net.address_regex) {
+            const rx = new RegExp(net.address_regex);
+            if (!rx.test(cleanedAddr)) {
+              return {
+                status: 400,
+                code: 'VALIDATION_ERROR',
+                message: `Address does not match ${net.code} format.`,
+              } as const;
+            }
+          }
+
+          const ins = await client.query(
+            `INSERT INTO public.treasury_wallets (
+               asset_symbol, network_code, wallet_label, wallet_tier, public_address, memo_or_tag, custody_provider_ref
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING *`,
+            [cleanedAsset, net.code, cleanedLabel, cleanedTier, cleanedAddr, cleanedMemo, cleanedRef]
+          );
+
+          await client.query(
+            `INSERT INTO public.admin_audit_logs (
+               admin_user_id, admin_label, action, record_type, record_id, details
+             ) VALUES ($1, $2, 'TREASURY_WALLET_REGISTERED', 'treasury_wallets', $3, $4)`,
+            [
+              actor.userId,
+              `${actor.fullName} (${actor.role})`,
+              ins.rows[0].id,
+              `Registered ${cleanedTier} treasury wallet ${cleanedLabel} (${cleanedAsset} on ${net.code}).`,
+            ]
+          );
+
+          return { status: 201, row: ins.rows[0] } as const;
+        });
+
+        if ('code' in outcome) {
+          res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+          return;
+        }
+        const r = outcome.row;
+        res.status(201).json({
+          ok: true,
+          data: {
+            id: String(r.id),
+            assetSymbol: String(r.asset_symbol),
+            networkCode: String(r.network_code),
+            walletLabel: String(r.wallet_label),
+            walletTier: String(r.wallet_tier),
+            publicAddress: String(r.public_address),
+            memoOrTag: r.memo_or_tag ? String(r.memo_or_tag) : null,
+            custodyProviderRef: r.custody_provider_ref ? String(r.custody_provider_ref) : null,
+            isActive: Boolean(r.is_active),
+          },
+        });
+      } catch (err) {
+        const mapped = classifyPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ ok: false, code: mapped.code, message: mapped.message });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.get(
+    '/admin/treasury/funding',
+    auth,
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      const rows = await runInTx(async (client) => {
+        const q = await client.query(
+          `SELECT id, treasury_wallet_id, asset_symbol, network_code, direction,
+                  amount::text AS amount, tx_hash, status, requested_by, approved_by,
+                  approved_at::text AS approved_at, confirmed_by, confirmed_at::text AS confirmed_at,
+                  rejected_by, rejected_at::text AS rejected_at, decision_note, note,
+                  idempotency_key, created_at::text AS created_at, updated_at::text AS updated_at
+           FROM public.treasury_funding_records
+           ORDER BY created_at DESC
+           LIMIT 200`
+        );
+        return q.rows.map((r) => ({
+          id: String(r.id),
+          treasuryWalletId: String(r.treasury_wallet_id),
+          assetSymbol: String(r.asset_symbol),
+          networkCode: String(r.network_code),
+          direction: String(r.direction),
+          amount: Number(r.amount),
+          txHash: r.tx_hash ? String(r.tx_hash) : null,
+          status: String(r.status) as TreasuryFundingStatus,
+          requestedBy: String(r.requested_by),
+          approvedBy: r.approved_by ? String(r.approved_by) : null,
+          confirmedBy: r.confirmed_by ? String(r.confirmed_by) : null,
+          rejectedBy: r.rejected_by ? String(r.rejected_by) : null,
+          decisionNote: r.decision_note ? String(r.decision_note) : null,
+          note: String(r.note),
+          idempotencyKey: String(r.idempotency_key),
+          createdAt: toIso(r.created_at),
+          updatedAt: toIso(r.updated_at),
+        }));
+      });
+      res.json({ ok: true, data: rows });
+    })
+  );
+
+  router.post(
+    '/admin/treasury/funding',
+    auth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required.',
+        });
+        return;
+      }
+
+      const { treasuryWalletId, direction, amount, txHash, note } = req.body ?? {};
+      const cleanedWalletId = typeof treasuryWalletId === 'string' ? treasuryWalletId.trim() : '';
+      const cleanedDir =
+        direction === 'fund_inventory' || direction === 'withdraw_to_cold' || direction === 'rebalance'
+          ? direction
+          : null;
+      const cleanedTxHash = typeof txHash === 'string' && txHash.trim() ? txHash.trim() : null;
+      const cleanedNote = typeof note === 'string' ? note.trim() : '';
+      const cleanedIdem = idem.key;
+
+      if (!UUID_REGEX.test(cleanedWalletId) || !cleanedDir || cleanedNote.length < 4) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Valid treasuryWalletId, direction, and note (min 4 chars) are required.',
+        });
+        return;
+      }
+
+      let amountScaled: bigint;
+      try {
+        amountScaled = parseToScaled(amount);
+      } catch {
+        res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Valid positive amount is required.' });
+        return;
+      }
+      if (amountScaled <= 0n) {
+        res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Amount must be greater than zero.' });
+        return;
+      }
+
+      const roundedAmountStr = scaledToFixed(roundScaled(amountScaled, 18), 18);
+
+      try {
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'treasury_funding_create',
+            actorId: actor.userId,
+            idempotencyKey: cleanedIdem,
+            payload: {
+              treasuryWalletId: cleanedWalletId,
+              direction: cleanedDir,
+              amount: roundedAmountStr,
+              txHash: cleanedTxHash,
+              note: cleanedNote,
+            },
+            conflictMessage: 'Idempotency key already used for a different treasury funding request.',
+            run: async () => {
+              const exRes = await client.query(
+                `SELECT * FROM public.treasury_funding_records WHERE idempotency_key = $1 LIMIT 1`,
+                [cleanedIdem]
+              );
+              if (exRes.rows.length > 0) {
+                const ex = exRes.rows[0];
+                if (
+                  ex.treasury_wallet_id === cleanedWalletId &&
+                  ex.direction === cleanedDir &&
+                  parseToScaled(ex.amount) === roundScaled(amountScaled, 18)
+                ) {
+                  return {
+                    status: 200,
+                    responseBody: {
+                      ok: true,
+                      data: {
+                        id: String(ex.id),
+                        treasuryWalletId: String(ex.treasury_wallet_id),
+                        assetSymbol: String(ex.asset_symbol),
+                        networkCode: String(ex.network_code),
+                        direction: String(ex.direction),
+                        amount: Number(ex.amount),
+                        txHash: ex.tx_hash ? String(ex.tx_hash) : null,
+                        status: String(ex.status),
+                        requestedBy: String(ex.requested_by),
+                        note: String(ex.note),
+                        idempotencyKey: String(ex.idempotency_key),
+                        idempotentReplay: true,
+                      },
+                    },
+                  } as const;
+                }
+                return {
+                  status: 409,
+                  code: 'CONFLICT',
+                  message: 'Idempotency key already used for a different treasury funding request.',
+                } as const;
+              }
+
+              const walRes = await client.query<{
+                id: string;
+                asset_symbol: string;
+                network_code: string;
+                is_active: boolean;
+              }>(
+                `SELECT id, asset_symbol, network_code, is_active
+                 FROM public.treasury_wallets
+                 WHERE id = $1
+                 LIMIT 1`,
+                [cleanedWalletId]
+              );
+              const wal = walRes.rows[0];
+              if (!wal || !wal.is_active) {
+                return { status: 400, code: 'VALIDATION_ERROR', message: 'Active treasury wallet not found.' } as const;
+              }
+
+              const ins = await client.query(
+                `INSERT INTO public.treasury_funding_records (
+                   treasury_wallet_id, asset_symbol, network_code, direction, amount, tx_hash,
+                   status, requested_by, note, idempotency_key
+                 ) VALUES ($1, $2, $3, $4, $5, $6, 'PENDING_APPROVAL', $7, $8, $9)
+                 RETURNING *`,
+                [
+                  wal.id,
+                  wal.asset_symbol,
+                  wal.network_code,
+                  cleanedDir,
+                  roundedAmountStr,
+                  cleanedTxHash,
+                  actor.userId,
+                  cleanedNote,
+                  cleanedIdem,
+                ]
+              );
+
+              await client.query(
+                `INSERT INTO public.admin_audit_logs (
+                   admin_user_id, admin_label, action, record_type, record_id, details
+                 ) VALUES ($1, $2, 'TREASURY_FUNDING_REQUESTED', 'treasury_funding_records', $3, $4)`,
+                [
+                  actor.userId,
+                  `${actor.fullName} (${actor.role})`,
+                  ins.rows[0].id,
+                  `Requested ${cleanedDir} ${scaledToFixed(roundScaled(amountScaled, 8), 8)} ${wal.asset_symbol} (${wal.network_code}).`,
+                ]
+              );
+
+              const r = ins.rows[0];
+              return {
+                status: 201,
+                responseBody: {
+                  ok: true,
+                  data: {
+                    id: String(r.id),
+                    treasuryWalletId: String(r.treasury_wallet_id),
+                    assetSymbol: String(r.asset_symbol),
+                    networkCode: String(r.network_code),
+                    direction: String(r.direction),
+                    amount: Number(r.amount),
+                    txHash: r.tx_hash ? String(r.tx_hash) : null,
+                    status: String(r.status),
+                    requestedBy: String(r.requested_by),
+                    note: String(r.note),
+                    idempotencyKey: String(r.idempotency_key),
+                    idempotentReplay: false,
+                  },
+                },
+              } as const;
+            },
+          })
+        );
+
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        const outcome = idemOutcome.result;
+        if ('code' in outcome) {
+          res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+          return;
+        }
+        res.status(outcome.status).json(outcome.responseBody);
+      } catch (err) {
+        const mapped = classifyPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ ok: false, code: mapped.code, message: mapped.message });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.post(
+    '/admin/treasury/funding/:id/decision',
+    auth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const fundingId = req.params.id;
+      if (!UUID_REGEX.test(fundingId)) {
+        res.status(404).json({ ok: false, code: 'NOT_FOUND', message: 'Treasury funding record not found.' });
+        return;
+      }
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required.',
+        });
+        return;
+      }
+
+      const { decision, note, txHash } = req.body ?? {};
+      if (decision !== 'APPROVED' && decision !== 'CONFIRMED' && decision !== 'REJECTED') {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'decision must be APPROVED, CONFIRMED, or REJECTED.',
+        });
+        return;
+      }
+      const cleanNote = typeof note === 'string' && note.trim() ? note.trim() : null;
+      const cleanTxHash = typeof txHash === 'string' && txHash.trim() ? txHash.trim() : null;
+
+      try {
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'treasury_funding_decision',
+            actorId: actor.userId,
+            idempotencyKey: idem.key,
+            payload: { fundingId, decision, note: cleanNote, txHash: cleanTxHash },
+            conflictMessage: 'Idempotency key already used for a different treasury funding decision.',
+            run: async () => {
+              const curRes = await client.query(
+                `SELECT * FROM public.treasury_funding_records WHERE id = $1 FOR UPDATE`,
+                [fundingId]
+              );
+              const cur = curRes.rows[0];
+              if (!cur) {
+                return { status: 404, code: 'NOT_FOUND', message: 'Treasury funding record not found.' } as const;
+              }
+
+              const previous = {
+                id: String(cur.id),
+                treasuryWalletId: String(cur.treasury_wallet_id),
+                assetSymbol: String(cur.asset_symbol),
+                networkCode: String(cur.network_code),
+                direction: String(cur.direction),
+                amount: String(cur.amount),
+                requestedBy: String(cur.requested_by),
+                note: String(cur.note),
+                idempotencyKey: String(cur.idempotency_key),
+                status: String(cur.status) as TreasuryFundingStatus,
+                approvedBy: cur.approved_by ? String(cur.approved_by) : null,
+                rejectedBy: cur.rejected_by ? String(cur.rejected_by) : null,
+                confirmedBy: cur.confirmed_by ? String(cur.confirmed_by) : null,
+                decisionNote: cur.decision_note ? String(cur.decision_note) : null,
+              };
+
+              const resolvedTxHash = cleanTxHash ?? (cur.tx_hash ? String(cur.tx_hash) : null);
+              if (decision === 'CONFIRMED' && (!resolvedTxHash || resolvedTxHash.length < 10)) {
+                return {
+                  status: 400,
+                  code: 'TX_HASH_REQUIRED',
+                  message: 'A verified settlement/blockchain transaction hash (min 10 chars) is required to confirm treasury funding.',
+                } as const;
+              }
+
+              const next = {
+                ...previous,
+                status: decision as TreasuryFundingStatus,
+                approvedBy: decision === 'APPROVED' ? actor.userId : previous.approvedBy,
+                rejectedBy: decision === 'REJECTED' ? actor.userId : previous.rejectedBy,
+                confirmedBy: decision === 'CONFIRMED' ? actor.userId : previous.confirmedBy,
+                decisionNote: decision === 'CONFIRMED' ? previous.decisionNote : (cleanNote ?? previous.decisionNote),
+              };
+
+              const check = validateTreasuryFundingTransition({
+                previous,
+                next,
+                actorUserId: actor.userId,
+                actorRole: actor.role,
+                actorAccountStatus: actor.accountStatus,
+              });
+              if (!check.allowed) {
+                const status =
+                  check.code === 'SELF_APPROVAL_REQUIRES_SUPER_ADMIN' ||
+                  check.code === 'SELF_APPROVAL_FORBIDDEN_FOR_REQUEST_TYPE' ||
+                  check.code === 'UNAUTHORIZED_ROLE' ||
+                  check.code === 'ACTOR_SUSPENDED'
+                    ? 403
+                    : check.code === 'DECISION_NOTE_REQUIRED'
+                      ? 400
+                      : 409;
+                return { status, code: check.code, message: check.reason } as const;
+              }
+
+              const upd = await client.query(
+                `UPDATE public.treasury_funding_records
+                 SET status = $2,
+                     approved_by = $3,
+                     approved_at = CASE WHEN $2 = 'APPROVED' THEN NOW() ELSE approved_at END,
+                     confirmed_by = $4,
+                     confirmed_at = CASE WHEN $2 = 'CONFIRMED' THEN NOW() ELSE confirmed_at END,
+                     rejected_by = $5,
+                     rejected_at = CASE WHEN $2 = 'REJECTED' THEN NOW() ELSE rejected_at END,
+                     decision_note = $6,
+                     tx_hash = $7
+                 WHERE id = $1
+                 RETURNING *`,
+                [
+                  fundingId,
+                  next.status,
+                  next.approvedBy,
+                  next.confirmedBy,
+                  next.rejectedBy,
+                  next.decisionNote,
+                  resolvedTxHash,
+                ]
+              );
+
+              await client.query(
+                `INSERT INTO public.admin_audit_logs (
+                   admin_user_id, admin_label, action, record_type, record_id, details
+                 ) VALUES ($1, $2, $3, 'treasury_funding_records', $4, $5)`,
+                [
+                  actor.userId,
+                  `${actor.fullName} (${actor.role})`,
+                  `TREASURY_FUNDING_${next.status}`,
+                  fundingId,
+                  `${next.status} treasury funding ${previous.assetSymbol} ${previous.amount}${resolvedTxHash ? ` (tx ${resolvedTxHash})` : ''}.`,
+                ]
+              );
+
+              const r = upd.rows[0];
+              return {
+                status: 200,
+                responseBody: {
+                  ok: true,
+                  data: {
+                    id: String(r.id),
+                    status: String(r.status),
+                    assetSymbol: String(r.asset_symbol),
+                    amount: Number(r.amount),
+                    txHash: r.tx_hash ? String(r.tx_hash) : null,
+                    approvedBy: r.approved_by ? String(r.approved_by) : null,
+                    confirmedBy: r.confirmed_by ? String(r.confirmed_by) : null,
+                    rejectedBy: r.rejected_by ? String(r.rejected_by) : null,
+                    decisionNote: r.decision_note ? String(r.decision_note) : null,
+                  },
+                },
+              } as const;
+            },
+          })
+        );
+
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        const outcome = idemOutcome.result;
+        if ('code' in outcome) {
+          res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+          return;
+        }
+        res.status(outcome.status).json(outcome.responseBody);
+      } catch (err) {
+        const mapped = classifyPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ ok: false, code: mapped.code, message: mapped.message });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
   router.post(
     '/admin/adjustments',
     auth,
     requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
-      const { userId, assetSymbol, direction, amount, reasonCode, note } = req.body ?? {};
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required to prevent duplicate adjustments.',
+        });
+        return;
+      }
+
+      const {
+        userId,
+        assetSymbol,
+        direction,
+        amount,
+        reasonCode,
+        note,
+        reversalOfTxId,
+      } = req.body ?? {};
       const cleanedUserId = typeof userId === 'string' ? userId.trim() : '';
       const cleanedAsset = typeof assetSymbol === 'string' ? assetSymbol.trim().toUpperCase() : '';
       const cleanedReason = typeof reasonCode === 'string' ? reasonCode.trim() : '';
       const cleanedNote = typeof note === 'string' ? note.trim() : '';
+      const cleanedIdempotency = idem.key;
+      const bodyReversalId = typeof reversalOfTxId === 'string' && reversalOfTxId.trim() ? reversalOfTxId.trim() : '';
 
       if (!UUID_REGEX.test(cleanedUserId)) {
         res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Valid customer userId is required.' });
@@ -1057,6 +2268,10 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         });
         return;
       }
+      if (bodyReversalId && !UUID_REGEX.test(bodyReversalId)) {
+        res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'reversalOfTxId must be a valid UUID.' });
+        return;
+      }
 
       let amountScaled: bigint;
       try {
@@ -1069,161 +2284,365 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Amount must be greater than zero.' });
         return;
       }
+      const roundedDelta = roundScaled(amountScaled, 18);
+      const roundedAmountStr = scaledToFixed(roundedDelta, 18);
 
       try {
-        const outcome = await runInTx(async (client) => {
-          await client.query('SELECT public.acquire_user_account_lock($1)', [cleanedUserId]);
-
-          const profRes = await client.query<{
-            id: string;
-            public_user_id: string;
-            account_status: AccountStatus;
-          }>(
-            `SELECT id, public_user_id, account_status
-             FROM public.profiles
-             WHERE id = $1
-             FOR KEY SHARE`,
-            [cleanedUserId]
-          );
-          const customer = profRes.rows[0];
-          if (!customer) {
-            return { status: 404, code: 'NOT_FOUND', message: 'Customer account not found.' } as const;
-          }
-          if (customer.account_status === 'closed') {
-            return {
-              status: 409,
-              code: 'ACCOUNT_CLOSED',
-              message: 'Cannot post ledger adjustments to a closed account.',
-            } as const;
-          }
-
-          const assetRes = await client.query<{ symbol: string }>(
-            `SELECT symbol FROM public.assets WHERE UPPER(symbol) = $1 LIMIT 1`,
-            [cleanedAsset]
-          );
-          const assetRow = assetRes.rows[0];
-          if (!assetRow) {
-            return { status: 400, code: 'VALIDATION_ERROR', message: `Unsupported asset ${cleanedAsset}.` } as const;
-          }
-
-          await client.query(
-            `INSERT INTO public.wallet_balances (user_id, asset_symbol, available, reserved)
-             VALUES ($1, $2, 0, 0)
-             ON CONFLICT (user_id, asset_symbol) DO NOTHING`,
-            [cleanedUserId, assetRow.symbol]
-          );
-
-          const balRes = await client.query<{ available: string }>(
-            `SELECT available::text AS available
-             FROM public.wallet_balances
-             WHERE user_id = $1 AND asset_symbol = $2
-             FOR UPDATE`,
-            [cleanedUserId, assetRow.symbol]
-          );
-
-          const prevAvail = parseToScaled(balRes.rows[0].available);
-          const roundedDelta = roundScaled(amountScaled, 18);
-          const nextAvail =
-            direction === 'credit'
-              ? addScaled(prevAvail, roundedDelta)
-              : subScaled(prevAvail, roundedDelta);
-
-          if (nextAvail < 0n) {
-            return {
-              status: 400,
-              code: 'INSUFFICIENT_BALANCE',
-              message: `Insufficient available ${assetRow.symbol} balance for debit adjustment.`,
-            } as const;
-          }
-
-          const signedDelta = direction === 'credit' ? roundedDelta : -roundedDelta;
-          const nextAvailStr = scaledToFixed(nextAvail, 18);
-          const signedDeltaStr = scaledToFixed(signedDelta, 18);
-
-          await client.query(
-            `UPDATE public.wallet_balances
-             SET available = $3, updated_at = NOW()
-             WHERE user_id = $1 AND asset_symbol = $2`,
-            [cleanedUserId, assetRow.symbol, nextAvailStr]
-          );
-
-          const adjId = crypto.randomUUID();
-          const txType = cleanedReason === 'REVERSAL' ? 'reversal' : 'adjustment';
-          const summary = `Admin ${direction} of ${scaledToFixed(roundedDelta, 8)} ${assetRow.symbol} (${cleanedReason}): ${cleanedNote}`;
-
-          const txRes = await client.query(
-            `INSERT INTO public.ledger_transactions (
-               user_id, type, reference_id, idempotency_key, source_account, reason_code, summary
-             ) VALUES ($1, $2, $3, $4, 'internal_admin_ops', $5, $6)
-             RETURNING id, user_id, type, reference_id, idempotency_key, source_account,
-                       reason_code, reversal_of_tx_id, summary, created_at::text AS created_at`,
-            [cleanedUserId, txType, adjId, `adj-${adjId}`, cleanedReason, summary]
-          );
-          const txRow = mapLedgerTxRow(txRes.rows[0]);
-
-          const entryRes = await client.query(
-            `INSERT INTO public.ledger_entries (
-               transaction_id, user_id, asset_symbol, bucket, delta_amount, balance_after, entry_role
-             ) VALUES ($1, $2, $3, 'available', $4, $5, $6)
-             RETURNING id, transaction_id, user_id, asset_symbol, bucket,
-                       delta_amount::text AS delta_amount, balance_after::text AS balance_after,
-                       entry_role, created_at::text AS created_at`,
-            [
-              txRow.id,
-              cleanedUserId,
-              assetRow.symbol,
-              signedDeltaStr,
-              nextAvailStr,
-              direction === 'credit' ? 'admin_credit' : 'admin_debit',
-            ]
-          );
-          const entryRow = mapLedgerEntryRow(entryRes.rows[0]);
-
-          await client.query(
-            `INSERT INTO public.admin_audit_logs (
-               admin_user_id, admin_label, action, affected_user_id, affected_public_user_id,
-               record_type, record_id, details
-             ) VALUES ($1, $2, $3, $4, $5, 'ledger_transactions', $6, $7)`,
-            [
-              actor.userId,
-              `${actor.fullName} (${actor.role})`,
-              direction === 'credit' ? 'LEDGER_ADJUSTMENT_CREDIT' : 'LEDGER_ADJUSTMENT_DEBIT',
-              cleanedUserId,
-              customer.public_user_id,
-              txRow.id,
-              summary,
-            ]
-          );
-
-          await client.query(
-            `INSERT INTO public.notifications (user_id, title, message, category)
-             VALUES ($1, $2, $3, 'Account')`,
-            [
-              cleanedUserId,
-              `Account Balance ${direction === 'credit' ? 'Credited' : 'Adjusted'} (${assetRow.symbol})`,
-              `${scaledToFixed(roundedDelta, 8)} ${assetRow.symbol} (${cleanedReason}). ${cleanedNote}`,
-            ]
-          );
-
-          return {
-            status: 201,
-            data: {
-              transaction: txRow,
-              entry: entryRow,
-              availableAfter: Number(nextAvailStr),
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'admin_adjustment',
+            actorId: actor.userId,
+            idempotencyKey: cleanedIdempotency,
+            payload: {
+              userId: cleanedUserId,
+              assetSymbol: cleanedAsset,
+              direction,
+              amount: roundedAmountStr,
+              reasonCode: cleanedReason,
+              note: cleanedNote,
+              ...(bodyReversalId ? { reversalOfTxId: bodyReversalId } : {}),
             },
-          } as const;
-        });
+            conflictMessage: 'Idempotency key was already used with different adjustment parameters.',
+            run: async () => {
+              await client.query('SELECT public.acquire_user_account_lock($1)', [cleanedUserId]);
 
+              const existingTxRes = await client.query(
+                `SELECT id, user_id, type, reference_id, idempotency_key, source_account,
+                        reason_code, reversal_of_tx_id, summary, created_at::text AS created_at
+                 FROM public.ledger_transactions
+                 WHERE idempotency_key = $1
+                 LIMIT 1`,
+                [cleanedIdempotency]
+              );
+              if (existingTxRes.rows.length > 0) {
+                const existingTx = existingTxRes.rows[0];
+                if (existingTx.user_id !== cleanedUserId) {
+                  return {
+                    status: 409,
+                    code: 'CONFLICT',
+                    message: 'Idempotency key belongs to another customer adjustment.',
+                  } as const;
+                }
+                const existingEntryRes = await client.query(
+                  `SELECT id, transaction_id, user_id, asset_symbol, bucket,
+                          delta_amount::text AS delta_amount, balance_after::text AS balance_after,
+                          entry_role, created_at::text AS created_at
+                   FROM public.ledger_entries
+                   WHERE transaction_id = $1
+                   LIMIT 1`,
+                  [existingTx.id]
+                );
+                const existingEntry = existingEntryRes.rows[0];
+                const expectedSignedDelta = direction === 'credit' ? roundedDelta : -roundedDelta;
+                if (
+                  existingEntry &&
+                  String(existingEntry.asset_symbol).toUpperCase() === cleanedAsset &&
+                  parseToScaled(existingEntry.delta_amount) === expectedSignedDelta
+                ) {
+                  return {
+                    status: 200,
+                    responseBody: {
+                      ok: true,
+                      message: 'Idempotent replay: ledger adjustment already recorded.',
+                      data: {
+                        idempotentReplay: true,
+                        transaction: mapLedgerTxRow(existingTx),
+                        entry: mapLedgerEntryRow(existingEntry),
+                        availableAfter: Number(existingEntry.balance_after),
+                      },
+                    },
+                  } as const;
+                }
+                return {
+                  status: 409,
+                  code: 'CONFLICT',
+                  message: 'Idempotency key was already used with different adjustment parameters.',
+                } as const;
+              }
+
+              const profRes = await client.query<{
+                id: string;
+                public_user_id: string;
+                account_status: AccountStatus;
+              }>(
+                `SELECT id, public_user_id, account_status
+                 FROM public.profiles
+                 WHERE id = $1
+                 FOR KEY SHARE`,
+                [cleanedUserId]
+              );
+              const customer = profRes.rows[0];
+              if (!customer) {
+                return { status: 404, code: 'NOT_FOUND', message: 'Customer account not found.' } as const;
+              }
+              if (customer.account_status === 'closed') {
+                return {
+                  status: 409,
+                  code: 'ACCOUNT_CLOSED',
+                  message: 'Cannot post ledger adjustments to a closed account.',
+                } as const;
+              }
+
+              const assetRes = await client.query<{ symbol: string }>(
+                `SELECT symbol FROM public.assets WHERE UPPER(symbol) = $1 LIMIT 1`,
+                [cleanedAsset]
+              );
+              const assetRow = assetRes.rows[0];
+              if (!assetRow) {
+                return { status: 400, code: 'VALIDATION_ERROR', message: `Unsupported asset ${cleanedAsset}.` } as const;
+              }
+
+              let resolvedTxType: 'adjustment' | 'reversal' = 'adjustment';
+              let resolvedSourceAccount =
+                direction === 'credit' ? 'company_inventory_desk' : 'customer_wallet';
+              let resolvedReversalOfTxId: string | null = null;
+
+              if (bodyReversalId) {
+                const origRes = await client.query<{
+                  id: string;
+                  type: string;
+                  asset_symbol: string;
+                  delta_amount: string;
+                }>(
+                  `SELECT lt.id, lt.type, le.asset_symbol, le.delta_amount::text AS delta_amount
+                   FROM public.ledger_transactions lt
+                   JOIN public.ledger_entries le ON le.transaction_id = lt.id
+                   WHERE lt.id = $1 AND lt.user_id = $2 AND le.asset_symbol = $3
+                   LIMIT 1`,
+                  [bodyReversalId, cleanedUserId, assetRow.symbol]
+                );
+                const orig = origRes.rows[0];
+                if (!orig) {
+                  return {
+                    status: 400,
+                    code: 'INVALID_REVERSAL',
+                    message: 'Referenced reversalOfTxId was not found for this customer and asset.',
+                  } as const;
+                }
+                if (orig.type === 'reversal') {
+                  return {
+                    status: 409,
+                    code: 'INVALID_REVERSAL',
+                    message: 'Cannot post a reversal referencing another reversal transaction.',
+                  } as const;
+                }
+                const origDeltaScaled = parseToScaled(orig.delta_amount);
+                if (direction === 'credit') {
+                  if (origDeltaScaled >= 0n || -origDeltaScaled < roundedDelta) {
+                    return {
+                      status: 400,
+                      code: 'INVALID_REVERSAL',
+                      message:
+                        'Credit reversal must reference a prior customer debit transaction of at least the reversal amount.',
+                    } as const;
+                  }
+                } else if (origDeltaScaled <= 0n || origDeltaScaled < roundedDelta) {
+                  return {
+                    status: 400,
+                    code: 'INVALID_REVERSAL',
+                    message:
+                      'Debit reversal must reference an earlier customer credit of at least the debit amount.',
+                  } as const;
+                }
+                const priorRev = await client.query(
+                  `SELECT id FROM public.ledger_transactions WHERE reversal_of_tx_id = $1 LIMIT 1`,
+                  [bodyReversalId]
+                );
+                if (priorRev.rows.length > 0) {
+                  return {
+                    status: 409,
+                    code: 'ALREADY_REVERSED',
+                    message: 'Referenced transaction has already been reversed.',
+                  } as const;
+                }
+                resolvedTxType = 'reversal';
+                resolvedReversalOfTxId = bodyReversalId;
+                resolvedSourceAccount =
+                  direction === 'credit' ? 'company_inventory_desk' : 'reversal_of_tx';
+              }
+
+              // Every customer balance credit MUST verify & atomically debit available company inventory
+              if (direction === 'credit') {
+                const invRes = await client.query<{
+                  id: string;
+                  available_amount: string;
+                  trading_enabled: boolean;
+                }>(
+                  `SELECT id, available_amount::text AS available_amount, trading_enabled
+                   FROM public.company_inventory
+                   WHERE asset_symbol = $1
+                   FOR UPDATE`,
+                  [assetRow.symbol]
+                );
+                const inv = invRes.rows[0];
+                const invAvailBefore = parseToScaled(inv?.available_amount ?? '0');
+                if (!inv || !inv.trading_enabled || invAvailBefore < roundedDelta) {
+                  return {
+                    status: 409,
+                    code: 'INSUFFICIENT_COMPANY_INVENTORY',
+                    message: `Insufficient company inventory for ${assetRow.symbol}. Available inventory is ${scaledToFixed(invAvailBefore, 8)} ${assetRow.symbol}.`,
+                  } as const;
+                }
+                const invAvailAfter = subScaled(invAvailBefore, roundedDelta);
+                const invAvailAfterStr = scaledToFixed(invAvailAfter, 18);
+                await client.query(
+                  `UPDATE public.company_inventory SET available_amount = $2, updated_at = NOW() WHERE asset_symbol = $1`,
+                  [assetRow.symbol, invAvailAfterStr]
+                );
+                await client.query(
+                  `INSERT INTO public.inventory_movements (
+                     asset_symbol, movement_type, bucket, delta_amount, balance_after,
+                     idempotency_key, summary, created_by
+                   ) VALUES ($1, 'trade_debit', 'available', $2, $3, $4, $5, $6)`,
+                  [
+                    assetRow.symbol,
+                    scaledToFixed(-roundedDelta, 18),
+                    invAvailAfterStr,
+                    `adj-inv-${cleanedIdempotency}`,
+                    `Customer ledger credit offset (${cleanedReason}, key ${cleanedIdempotency}): ${cleanedNote}`,
+                    actor.userId,
+                  ]
+                );
+              }
+
+              await client.query(
+                `INSERT INTO public.wallet_balances (user_id, asset_symbol, available, reserved)
+                 VALUES ($1, $2, 0, 0)
+                 ON CONFLICT (user_id, asset_symbol) DO NOTHING`,
+                [cleanedUserId, assetRow.symbol]
+              );
+
+              const balRes = await client.query<{ available: string }>(
+                `SELECT available::text AS available
+                 FROM public.wallet_balances
+                 WHERE user_id = $1 AND asset_symbol = $2
+                 FOR UPDATE`,
+                [cleanedUserId, assetRow.symbol]
+              );
+
+              const prevAvail = parseToScaled(balRes.rows[0].available);
+              const nextAvail =
+                direction === 'credit'
+                  ? addScaled(prevAvail, roundedDelta)
+                  : subScaled(prevAvail, roundedDelta);
+
+              if (nextAvail < 0n) {
+                return {
+                  status: 400,
+                  code: 'INSUFFICIENT_BALANCE',
+                  message: `Insufficient available ${assetRow.symbol} balance for debit adjustment.`,
+                } as const;
+              }
+
+              const signedDelta = direction === 'credit' ? roundedDelta : -roundedDelta;
+              const nextAvailStr = scaledToFixed(nextAvail, 18);
+              const signedDeltaStr = scaledToFixed(signedDelta, 18);
+
+              await client.query(
+                `UPDATE public.wallet_balances
+                 SET available = $3, updated_at = NOW()
+                 WHERE user_id = $1 AND asset_symbol = $2`,
+                [cleanedUserId, assetRow.symbol, nextAvailStr]
+              );
+
+              const referenceId = resolvedReversalOfTxId ?? crypto.randomUUID();
+              const summary = `Admin ${direction} of ${scaledToFixed(roundedDelta, 8)} ${assetRow.symbol} (${cleanedReason}, source ${resolvedSourceAccount}): ${cleanedNote}`;
+
+              const txRes = await client.query(
+                `INSERT INTO public.ledger_transactions (
+                   user_id, type, reference_id, idempotency_key, source_account, reason_code, reversal_of_tx_id, summary
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 RETURNING id, user_id, type, reference_id, idempotency_key, source_account,
+                           reason_code, reversal_of_tx_id, summary, created_at::text AS created_at`,
+                [
+                  cleanedUserId,
+                  resolvedTxType,
+                  referenceId,
+                  cleanedIdempotency,
+                  resolvedSourceAccount,
+                  cleanedReason,
+                  resolvedReversalOfTxId,
+                  summary,
+                ]
+              );
+              const txRow = mapLedgerTxRow(txRes.rows[0]);
+
+              const entryRes = await client.query(
+                `INSERT INTO public.ledger_entries (
+                   transaction_id, user_id, asset_symbol, bucket, delta_amount, balance_after, entry_role
+                 ) VALUES ($1, $2, $3, 'available', $4, $5, $6)
+                 RETURNING id, transaction_id, user_id, asset_symbol, bucket,
+                           delta_amount::text AS delta_amount, balance_after::text AS balance_after,
+                           entry_role, created_at::text AS created_at`,
+                [
+                  txRow.id,
+                  cleanedUserId,
+                  assetRow.symbol,
+                  signedDeltaStr,
+                  nextAvailStr,
+                  direction === 'credit' ? 'admin_credit' : 'admin_debit',
+                ]
+              );
+              const entryRow = mapLedgerEntryRow(entryRes.rows[0]);
+
+              await client.query(
+                `INSERT INTO public.admin_audit_logs (
+                   admin_user_id, admin_label, action, affected_user_id, affected_public_user_id,
+                   record_type, record_id, details
+                 ) VALUES ($1, $2, $3, $4, $5, 'ledger_transactions', $6, $7)`,
+                [
+                  actor.userId,
+                  `${actor.fullName} (${actor.role})`,
+                  direction === 'credit' ? 'LEDGER_ADJUSTMENT_CREDIT' : 'LEDGER_ADJUSTMENT_DEBIT',
+                  cleanedUserId,
+                  customer.public_user_id,
+                  txRow.id,
+                  summary,
+                ]
+              );
+
+              await client.query(
+                `INSERT INTO public.notifications (user_id, title, message, category)
+                 VALUES ($1, $2, $3, 'Account')`,
+                [
+                  cleanedUserId,
+                  `Account Balance ${direction === 'credit' ? 'Credited' : 'Adjusted'} (${assetRow.symbol})`,
+                  `${scaledToFixed(roundedDelta, 8)} ${assetRow.symbol} (${cleanedReason}). ${cleanedNote}`,
+                ]
+              );
+
+              return {
+                status: 201,
+                responseBody: {
+                  ok: true,
+                  message: 'Ledger adjustment posted and audited.',
+                  data: {
+                    idempotentReplay: false,
+                    transaction: txRow,
+                    entry: entryRow,
+                    availableAfter: Number(nextAvailStr),
+                  },
+                },
+              } as const;
+            },
+          })
+        );
+
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        const outcome = idemOutcome.result;
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
-        res.status(201).json({
-          ok: true,
-          message: 'Ledger adjustment posted and audited.',
-          data: outcome.data,
-        });
+        res.status(outcome.status).json(outcome.responseBody);
       } catch (err) {
         const mapped = classifyPgError(err);
         if (mapped) {
@@ -1241,9 +2660,34 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
     requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
-      const { assetSymbol, direction, amount, note, tradingEnabled, minThreshold } = req.body ?? {};
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey (min 4 chars) is required for inventory operations.',
+        });
+        return;
+      }
+
+      const {
+        assetSymbol,
+        direction,
+        amount,
+        note,
+        tradingEnabled,
+        minThreshold,
+        approvalRequestId,
+        fundingRecordId,
+        reconciliationRunId,
+      } = req.body ?? {};
       const cleanedAsset = typeof assetSymbol === 'string' ? assetSymbol.trim().toUpperCase() : '';
       const cleanedNote = typeof note === 'string' ? note.trim() : '';
+      const cleanedIdempotency = idem.key;
+      const cleanedApprovalId = typeof approvalRequestId === 'string' ? approvalRequestId.trim() : '';
+      const bodyFundingId = typeof fundingRecordId === 'string' && fundingRecordId.trim() ? fundingRecordId.trim() : '';
+      const bodyReconId =
+        typeof reconciliationRunId === 'string' && reconciliationRunId.trim() ? reconciliationRunId.trim() : '';
 
       if (!cleanedAsset || !cleanedNote || cleanedNote.length < 3) {
         res.status(400).json({
@@ -1264,7 +2708,29 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
       }
 
       let amountScaled = 0n;
+      let roundedDelta = 0n;
       if (direction !== 'config_only') {
+        if (!UUID_REGEX.test(cleanedApprovalId)) {
+          res.status(403).json({
+            ok: false,
+            code: 'APPROVAL_REQUIRED',
+            message:
+              'Company inventory balance adjustments require a maker-checker approved approvalRequestId.',
+          });
+          return;
+        }
+        if (bodyFundingId && !UUID_REGEX.test(bodyFundingId)) {
+          res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'fundingRecordId must be a valid UUID.' });
+          return;
+        }
+        if (bodyReconId && !UUID_REGEX.test(bodyReconId)) {
+          res.status(400).json({
+            ok: false,
+            code: 'VALIDATION_ERROR',
+            message: 'reconciliationRunId must be a valid UUID.',
+          });
+          return;
+        }
         try {
           amountScaled = parseToScaled(amount);
         } catch {
@@ -1275,115 +2741,498 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Amount must be greater than zero.' });
           return;
         }
+        roundedDelta = roundScaled(amountScaled, 18);
       }
 
       try {
-        const outcome = await runInTx(async (client) => {
-          const assetRes = await client.query<{ symbol: string }>(
-            `SELECT symbol FROM public.assets WHERE UPPER(symbol) = $1 LIMIT 1`,
-            [cleanedAsset]
-          );
-          const assetRow = assetRes.rows[0];
-          if (!assetRow) {
-            return { status: 400, code: 'VALIDATION_ERROR', message: `Unknown asset ${cleanedAsset}.` } as const;
-          }
+        const idemOutcome = await runInTx((client) =>
+          executeWithIdempotency({
+            client,
+            scope: 'admin_inventory_adjust',
+            actorId: actor.userId,
+            idempotencyKey: cleanedIdempotency,
+            payload: {
+              assetSymbol: cleanedAsset,
+              direction,
+              note: cleanedNote,
+              ...(direction !== 'config_only'
+                ? {
+                    amount: scaledToFixed(roundedDelta, 18),
+                    approvalRequestId: cleanedApprovalId,
+                    ...(bodyFundingId ? { fundingRecordId: bodyFundingId } : {}),
+                    ...(bodyReconId ? { reconciliationRunId: bodyReconId } : {}),
+                  }
+                : {}),
+              ...(typeof tradingEnabled === 'boolean' ? { tradingEnabled } : {}),
+              ...(minThreshold !== undefined && minThreshold !== null
+                ? { minThreshold: Number(minThreshold) }
+                : {}),
+            },
+            conflictMessage: 'Idempotency key already used for a different inventory adjustment.',
+            run: async () => {
+              const assetRes = await client.query<{ symbol: string }>(
+                `SELECT symbol FROM public.assets WHERE UPPER(symbol) = $1 LIMIT 1`,
+                [cleanedAsset]
+              );
+              const assetRow = assetRes.rows[0];
+              if (!assetRow) {
+                return { status: 400, code: 'VALIDATION_ERROR', message: `Unknown asset ${cleanedAsset}.` } as const;
+              }
 
-          await client.query(
-            `INSERT INTO public.company_inventory (asset_symbol, available_amount, reserved_amount, committed_amount, min_threshold, trading_enabled)
-             VALUES ($1, 0, 0, 0, 0, TRUE)
-             ON CONFLICT (asset_symbol) DO NOTHING`,
-            [assetRow.symbol]
-          );
+              if (direction !== 'config_only') {
+                const existingMovRes = await client.query<{
+                  id: string;
+                  asset_symbol: string;
+                  delta_amount: string;
+                }>(
+                  `SELECT id, asset_symbol, delta_amount::text AS delta_amount
+                   FROM public.inventory_movements
+                   WHERE idempotency_key = $1
+                   LIMIT 1`,
+                  [cleanedIdempotency]
+                );
+                if (existingMovRes.rows.length > 0) {
+                  const exMov = existingMovRes.rows[0];
+                  const expectedSigned = direction === 'credit' ? roundedDelta : -roundedDelta;
+                  if (
+                    exMov.asset_symbol === assetRow.symbol &&
+                    parseToScaled(exMov.delta_amount) === expectedSigned
+                  ) {
+                    const curInvRes = await client.query(
+                      `SELECT * FROM public.company_inventory WHERE asset_symbol = $1 LIMIT 1`,
+                      [assetRow.symbol]
+                    );
+                    return {
+                      status: 200,
+                      responseBody: {
+                        ok: true,
+                        message: 'Idempotent replay: inventory movement already recorded.',
+                        data: { ...mapInventoryRow(curInvRes.rows[0]), idempotentReplay: true },
+                      },
+                    } as const;
+                  }
+                  return {
+                    status: 409,
+                    code: 'CONFLICT',
+                    message: 'Idempotency key already used for a different inventory movement.',
+                  } as const;
+                }
+              }
 
-          const invRes = await client.query<{
-            id: string;
-            available_amount: string;
-            min_threshold: string;
-            trading_enabled: boolean;
-          }>(
-            `SELECT id, available_amount::text AS available_amount, min_threshold::text AS min_threshold, trading_enabled
-             FROM public.company_inventory
-             WHERE asset_symbol = $1
-             FOR UPDATE`,
-            [assetRow.symbol]
-          );
-          const current = invRes.rows[0];
-          const prevAvail = parseToScaled(current.available_amount);
-          const roundedDelta = roundScaled(amountScaled, 18);
+              await client.query(
+                `INSERT INTO public.company_inventory (asset_symbol, available_amount, reserved_amount, committed_amount, min_threshold, trading_enabled)
+                 VALUES ($1, 0, 0, 0, 0, TRUE)
+                 ON CONFLICT (asset_symbol) DO NOTHING`,
+                [assetRow.symbol]
+              );
 
-          let nextAvail = prevAvail;
-          if (direction === 'credit') {
-            nextAvail = addScaled(prevAvail, roundedDelta);
-          } else if (direction === 'debit') {
-            nextAvail = subScaled(prevAvail, roundedDelta);
-          }
+              const invRes = await client.query<{
+                id: string;
+                available_amount: string;
+                min_threshold: string;
+                trading_enabled: boolean;
+              }>(
+                `SELECT id, available_amount::text AS available_amount, min_threshold::text AS min_threshold, trading_enabled
+                 FROM public.company_inventory
+                 WHERE asset_symbol = $1
+                 FOR UPDATE`,
+                [assetRow.symbol]
+              );
+              const current = invRes.rows[0];
+              const prevAvail = parseToScaled(current.available_amount);
 
-          if (nextAvail < 0n) {
-            return {
-              status: 400,
-              code: 'INSUFFICIENT_INVENTORY',
-              message: `Insufficient company inventory available for ${assetRow.symbol} debit.`,
-            } as const;
-          }
+              let treasuryWalletId: string | null = null;
+              let fundingRecordIdResolved: string | null = null;
+              let blockchainTxHash: string | null = null;
+              let movementType: 'funding_credit' | 'reconciliation_adjustment' = 'reconciliation_adjustment';
 
-          const nextEnabled =
-            typeof tradingEnabled === 'boolean' ? tradingEnabled : current.trading_enabled;
-          const nextThreshold =
-            minThreshold !== undefined && minThreshold !== null && Number.isFinite(Number(minThreshold)) && Number(minThreshold) >= 0
-              ? Number(minThreshold)
-              : Number(current.min_threshold);
+              if (direction !== 'config_only') {
+                const appRes = await client.query(
+                  `SELECT * FROM public.approval_requests WHERE id = $1 FOR UPDATE`,
+                  [cleanedApprovalId]
+                );
+                const appRow = appRes.rows[0];
+                if (!appRow) {
+                  return { status: 404, code: 'APPROVAL_REQUEST_NOT_FOUND', message: 'Approval request not found.' } as const;
+                }
+                if (appRow.request_type !== 'inventory_adjustment' || appRow.target_table !== 'company_inventory') {
+                  return {
+                    status: 400,
+                    code: 'APPROVAL_TYPE_MISMATCH',
+                    message: 'Referenced approval request is not for inventory_adjustment.',
+                  } as const;
+                }
+                if (appRow.status === 'EXECUTED') {
+                  return {
+                    status: 409,
+                    code: 'APPROVAL_ALREADY_EXECUTED',
+                    message: 'Inventory approval request has already been executed.',
+                  } as const;
+                }
+                if (appRow.status !== 'APPROVED') {
+                  return {
+                    status: 409,
+                    code: 'APPROVAL_REQUIRED',
+                    message: `Approval request is ${appRow.status}; second-admin approval is required before execution.`,
+                  } as const;
+                }
 
-          const nextAvailStr = scaledToFixed(nextAvail, 18);
-          const updatedInv = await client.query(
-            `UPDATE public.company_inventory
-             SET available_amount = $2,
-                 min_threshold = $3,
-                 trading_enabled = $4,
-                 updated_at = NOW()
-             WHERE asset_symbol = $1
-             RETURNING *`,
-            [assetRow.symbol, nextAvailStr, nextThreshold, nextEnabled]
-          );
+                const appPayload = (appRow.payload ?? {}) as Record<string, unknown>;
+                const approvedAmountScaled =
+                  appPayload.amount !== undefined && appPayload.amount !== null
+                    ? roundScaled(parseToScaled(appPayload.amount as string | number), 18)
+                    : -1n;
+                if (
+                  String(appPayload.assetSymbol ?? '').toUpperCase() !== assetRow.symbol ||
+                  appPayload.direction !== direction ||
+                  approvedAmountScaled !== roundedDelta
+                ) {
+                  return {
+                    status: 409,
+                    code: 'APPROVAL_PAYLOAD_MISMATCH',
+                    message: 'Inventory adjustment parameters do not match the approved maker-checker request.',
+                  } as const;
+                }
 
-          if (direction !== 'config_only') {
-            const signedDelta = direction === 'credit' ? roundedDelta : -roundedDelta;
-            await client.query(
-              `INSERT INTO public.inventory_movements (
-                 asset_symbol, movement_type, bucket, delta_amount, balance_after,
-                 idempotency_key, summary, created_by
-               ) VALUES ($1, $2, 'available', $3, $4, $5, $6, $7)`,
-              [
-                assetRow.symbol,
-                direction === 'credit' ? 'funding_credit' : 'reconciliation_adjustment',
-                scaledToFixed(signedDelta, 18),
-                nextAvailStr,
-                `inv-adj-${crypto.randomUUID()}`,
-                `Admin inventory ${direction} (${assetRow.symbol}): ${cleanedNote}`,
-                actor.userId,
-              ]
-            );
-          }
+                const prevApproval = {
+                  id: String(appRow.id),
+                  requestType: String(appRow.request_type) as ApprovalRequestType,
+                  targetTable: String(appRow.target_table),
+                  targetId: appRow.target_id ? String(appRow.target_id) : null,
+                  payload: appRow.payload,
+                  reasonCode: String(appRow.reason_code),
+                  summary: String(appRow.summary),
+                  requestedBy: String(appRow.requested_by),
+                  idempotencyKey: String(appRow.idempotency_key),
+                  status: String(appRow.status) as ApprovalRequestStatus,
+                  approvedBy: appRow.approved_by ? String(appRow.approved_by) : null,
+                  rejectedBy: appRow.rejected_by ? String(appRow.rejected_by) : null,
+                  executedBy: appRow.executed_by ? String(appRow.executed_by) : null,
+                  cancelledBy: appRow.cancelled_by ? String(appRow.cancelled_by) : null,
+                  decisionNote: appRow.decision_note ? String(appRow.decision_note) : null,
+                };
+                const transitionCheck = validateApprovalRequestTransition({
+                  previous: prevApproval,
+                  next: { ...prevApproval, status: 'EXECUTED', executedBy: actor.userId },
+                  actorUserId: actor.userId,
+                  actorRole: actor.role,
+                  actorAccountStatus: actor.accountStatus,
+                });
+                if (!transitionCheck.allowed) {
+                  return {
+                    status:
+                      transitionCheck.code === 'SELF_APPROVAL_FORBIDDEN_FOR_REQUEST_TYPE' ||
+                      transitionCheck.code === 'UNAUTHORIZED_ROLE' ||
+                      transitionCheck.code === 'ACTOR_SUSPENDED'
+                        ? 403
+                        : 409,
+                    code: transitionCheck.code,
+                    message: transitionCheck.reason,
+                  } as const;
+                }
 
-          await client.query(
-            `INSERT INTO public.admin_audit_logs (
-               admin_user_id, admin_label, action, record_type, record_id, details
-             ) VALUES ($1, $2, 'COMPANY_INVENTORY_UPDATED', 'company_inventory', $3, $4)`,
-            [
-              actor.userId,
-              `${actor.fullName} (${actor.role})`,
-              assetRow.symbol,
-              `Company inventory ${assetRow.symbol}: ${direction} ${direction !== 'config_only' ? scaledToFixed(roundedDelta, 8) : ''} (tradingEnabled=${nextEnabled}, minThreshold=${nextThreshold}). Note: ${cleanedNote}`,
-            ]
-          );
+                const payloadFundingId =
+                  typeof appPayload.fundingRecordId === 'string' ? appPayload.fundingRecordId.trim() : '';
+                const payloadReconId =
+                  typeof appPayload.reconciliationRunId === 'string' ? appPayload.reconciliationRunId.trim() : '';
+                if (
+                  (bodyFundingId && payloadFundingId && bodyFundingId !== payloadFundingId) ||
+                  (bodyReconId && payloadReconId && bodyReconId !== payloadReconId)
+                ) {
+                  return {
+                    status: 409,
+                    code: 'APPROVAL_PAYLOAD_MISMATCH',
+                    message: 'Funding or reconciliation reference differs from the approved request.',
+                  } as const;
+                }
+                const effectiveFundingId = payloadFundingId || bodyFundingId;
+                const effectiveReconId = payloadReconId || bodyReconId;
 
-          return { status: 200, data: mapInventoryRow(updatedInv.rows[0]) } as const;
-        });
+                if (direction === 'credit') {
+                  if (!effectiveFundingId && !effectiveReconId) {
+                    return {
+                      status: 400,
+                      code: 'UNVERIFIED_INVENTORY_FUNDING',
+                      message:
+                        'Company inventory credits require either a confirmed treasury fundingRecordId or a mismatch reconciliationRunId.',
+                    } as const;
+                  }
+                  if (effectiveFundingId && effectiveReconId) {
+                    return {
+                      status: 400,
+                      code: 'VALIDATION_ERROR',
+                      message: 'Specify either fundingRecordId or reconciliationRunId, not both.',
+                    } as const;
+                  }
 
+                  if (effectiveFundingId) {
+                    const frRes = await client.query<{
+                      id: string;
+                      treasury_wallet_id: string;
+                      asset_symbol: string;
+                      direction: string;
+                      amount: string;
+                      tx_hash: string | null;
+                      status: TreasuryFundingStatus;
+                    }>(
+                      `SELECT id, treasury_wallet_id, asset_symbol, direction, amount::text AS amount, tx_hash, status
+                       FROM public.treasury_funding_records
+                       WHERE id = $1
+                       FOR UPDATE`,
+                      [effectiveFundingId]
+                    );
+                    const fr = frRes.rows[0];
+                    if (!fr) {
+                      return {
+                        status: 404,
+                        code: 'UNVERIFIED_INVENTORY_FUNDING',
+                        message: 'Referenced treasury funding record not found.',
+                      } as const;
+                    }
+                    if (fr.status !== 'CONFIRMED') {
+                      return {
+                        status: 409,
+                        code: 'UNVERIFIED_INVENTORY_FUNDING',
+                        message: `Treasury funding record must be CONFIRMED before crediting inventory (current: ${fr.status}).`,
+                      } as const;
+                    }
+                    if (
+                      fr.asset_symbol !== assetRow.symbol ||
+                      (fr.direction !== 'fund_inventory' && fr.direction !== 'rebalance') ||
+                      roundScaled(parseToScaled(fr.amount), 18) !== roundedDelta
+                    ) {
+                      return {
+                        status: 400,
+                        code: 'UNVERIFIED_INVENTORY_FUNDING',
+                        message: 'Treasury funding record asset, direction, or amount does not match inventory credit.',
+                      } as const;
+                    }
+                    if (!fr.tx_hash || !fr.tx_hash.trim()) {
+                      return {
+                        status: 400,
+                        code: 'UNVERIFIED_INVENTORY_FUNDING',
+                        message: 'Treasury funding record requires a verified tx_hash before inventory credit.',
+                      } as const;
+                    }
+                    const [usedInv, usedLedger] = await Promise.all([
+                      client.query(
+                        `SELECT id FROM public.inventory_movements
+                         WHERE funding_record_id = $1 AND movement_type = 'funding_credit' LIMIT 1`,
+                        [effectiveFundingId]
+                      ),
+                      client.query(
+                        `SELECT id FROM public.ledger_transactions WHERE source_account = $1 LIMIT 1`,
+                        [`treasury_funding:${effectiveFundingId}`]
+                      ),
+                    ]);
+                    if (usedInv.rows.length > 0 || usedLedger.rows.length > 0) {
+                      return {
+                        status: 409,
+                        code: 'FUNDING_ALREADY_CONSUMED',
+                        message: 'Treasury funding record has already been credited.',
+                      } as const;
+                    }
+
+                    movementType = 'funding_credit';
+                    treasuryWalletId = fr.treasury_wallet_id;
+                    fundingRecordIdResolved = fr.id;
+                    blockchainTxHash = fr.tx_hash;
+                  } else {
+                    const reconRes = await client.query<{
+                      id: string;
+                      asset_symbol: string | null;
+                      status: string;
+                    }>(
+                      `SELECT id, asset_symbol, status FROM public.reconciliation_runs WHERE id = $1 LIMIT 1`,
+                      [effectiveReconId]
+                    );
+                    const recon = reconRes.rows[0];
+                    if (!recon || recon.status !== 'mismatch') {
+                      return {
+                        status: 400,
+                        code: 'UNVERIFIED_INVENTORY_FUNDING',
+                        message:
+                          'Reconciliation inventory credit requires an existing reconciliation_runs record with status=mismatch.',
+                      } as const;
+                    }
+                    if (recon.asset_symbol && recon.asset_symbol.toUpperCase() !== assetRow.symbol) {
+                      return {
+                        status: 400,
+                        code: 'UNVERIFIED_INVENTORY_FUNDING',
+                        message: `Reconciliation run asset (${recon.asset_symbol}) does not match ${assetRow.symbol}.`,
+                      } as const;
+                    }
+                    movementType = 'reconciliation_adjustment';
+                  }
+                } else {
+                  if (effectiveFundingId) {
+                    const frRes = await client.query<{
+                      id: string;
+                      treasury_wallet_id: string;
+                      asset_symbol: string;
+                      direction: string;
+                      amount: string;
+                      tx_hash: string | null;
+                      status: TreasuryFundingStatus;
+                    }>(
+                      `SELECT id, treasury_wallet_id, asset_symbol, direction, amount::text AS amount, tx_hash, status
+                       FROM public.treasury_funding_records
+                       WHERE id = $1
+                       FOR UPDATE`,
+                      [effectiveFundingId]
+                    );
+                    const fr = frRes.rows[0];
+                    if (
+                      !fr ||
+                      fr.status !== 'CONFIRMED' ||
+                      fr.asset_symbol !== assetRow.symbol ||
+                      (fr.direction !== 'withdraw_to_cold' && fr.direction !== 'rebalance') ||
+                      roundScaled(parseToScaled(fr.amount), 18) !== roundedDelta
+                    ) {
+                      return {
+                        status: 400,
+                        code: 'UNVERIFIED_INVENTORY_FUNDING',
+                        message: 'Referenced treasury withdrawal/rebalance funding record is invalid or unconfirmed.',
+                      } as const;
+                    }
+                    treasuryWalletId = fr.treasury_wallet_id;
+                    fundingRecordIdResolved = fr.id;
+                    blockchainTxHash = fr.tx_hash;
+                  } else if (effectiveReconId) {
+                    const reconRes = await client.query<{ id: string; status: string }>(
+                      `SELECT id, status FROM public.reconciliation_runs WHERE id = $1 LIMIT 1`,
+                      [effectiveReconId]
+                    );
+                    if (!reconRes.rows[0] || reconRes.rows[0].status !== 'mismatch') {
+                      return {
+                        status: 400,
+                        code: 'UNVERIFIED_INVENTORY_FUNDING',
+                        message: 'Referenced reconciliation run does not exist or is not in mismatch status.',
+                      } as const;
+                    }
+                  }
+                  movementType = 'reconciliation_adjustment';
+                }
+
+                const execUpd = await client.query(
+                  `UPDATE public.approval_requests
+                   SET status = 'EXECUTED',
+                       executed_by = $2,
+                       executed_at = NOW()
+                   WHERE id = $1 AND status = 'APPROVED'`,
+                  [cleanedApprovalId, actor.userId]
+                );
+                if (execUpd.rowCount !== 1) {
+                  return {
+                    status: 409,
+                    code: 'APPROVAL_CONFLICT',
+                    message: 'Approval request state changed concurrently.',
+                  } as const;
+                }
+              }
+
+              let nextAvail = prevAvail;
+              if (direction === 'credit') {
+                nextAvail = addScaled(prevAvail, roundedDelta);
+              } else if (direction === 'debit') {
+                nextAvail = subScaled(prevAvail, roundedDelta);
+              }
+
+              if (nextAvail < 0n) {
+                return {
+                  status: 400,
+                  code: 'INSUFFICIENT_INVENTORY',
+                  message: `Insufficient company inventory available for ${assetRow.symbol} debit.`,
+                } as const;
+              }
+
+              const nextEnabled =
+                typeof tradingEnabled === 'boolean' ? tradingEnabled : current.trading_enabled;
+              const nextThreshold =
+                minThreshold !== undefined &&
+                minThreshold !== null &&
+                Number.isFinite(Number(minThreshold)) &&
+                Number(minThreshold) >= 0
+                  ? Number(minThreshold)
+                  : Number(current.min_threshold);
+
+              const nextAvailStr = scaledToFixed(nextAvail, 18);
+              const updatedInv = await client.query(
+                `UPDATE public.company_inventory
+                 SET available_amount = $2,
+                     min_threshold = $3,
+                     trading_enabled = $4,
+                     updated_at = NOW()
+                 WHERE asset_symbol = $1
+                 RETURNING *`,
+                [assetRow.symbol, nextAvailStr, nextThreshold, nextEnabled]
+              );
+
+              if (direction !== 'config_only') {
+                const signedDelta = direction === 'credit' ? roundedDelta : -roundedDelta;
+                await client.query(
+                  `INSERT INTO public.inventory_movements (
+                     asset_symbol, movement_type, bucket, delta_amount, balance_after,
+                     treasury_wallet_id, funding_record_id, blockchain_tx_hash,
+                     idempotency_key, summary, created_by
+                   ) VALUES ($1, $2, 'available', $3, $4, $5, $6, $7, $8, $9, $10)`,
+                  [
+                    assetRow.symbol,
+                    movementType,
+                    scaledToFixed(signedDelta, 18),
+                    nextAvailStr,
+                    treasuryWalletId,
+                    fundingRecordIdResolved,
+                    blockchainTxHash,
+                    cleanedIdempotency,
+                    `Admin inventory ${direction} (${assetRow.symbol}, approval ${cleanedApprovalId}): ${cleanedNote}`,
+                    actor.userId,
+                  ]
+                );
+              }
+
+              await client.query(
+                `INSERT INTO public.admin_audit_logs (
+                   admin_user_id, admin_label, action, record_type, record_id, details
+                 ) VALUES ($1, $2, 'COMPANY_INVENTORY_UPDATED', 'company_inventory', $3, $4)`,
+                [
+                  actor.userId,
+                  `${actor.fullName} (${actor.role})`,
+                  assetRow.symbol,
+                  `Company inventory ${assetRow.symbol}: ${direction} ${
+                    direction !== 'config_only'
+                      ? `${scaledToFixed(roundedDelta, 8)} [approval=${cleanedApprovalId}${fundingRecordIdResolved ? `, funding=${fundingRecordIdResolved}` : ''}]`
+                      : ''
+                  } (tradingEnabled=${nextEnabled}, minThreshold=${nextThreshold}). Note: ${cleanedNote}`,
+                ]
+              );
+
+              return {
+                status: 200,
+                responseBody: {
+                  ok: true,
+                  message: 'Company inventory updated.',
+                  data: { ...mapInventoryRow(updatedInv.rows[0]), idempotentReplay: false },
+                },
+              } as const;
+            },
+          })
+        );
+
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({ ok: false, code: idemOutcome.code, message: idemOutcome.message });
+          return;
+        }
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        const outcome = idemOutcome.result;
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
-        res.json({ ok: true, message: 'Company inventory updated.', data: outcome.data });
+        res.status(outcome.status).json(outcome.responseBody);
       } catch (err) {
         const mapped = classifyPgError(err);
         if (mapped) {

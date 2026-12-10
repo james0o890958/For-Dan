@@ -2,6 +2,7 @@ import type {
   AccountStatus,
   AppRole,
   Asset,
+  CompanyInventoryItem,
   DepositRecord,
   KycStatus,
   LedgerEntry,
@@ -701,6 +702,7 @@ export function fulfilManualPurchaseOrderRecord(params: {
   existingOrders: ManualPurchaseOrder[];
   existingDeposits?: DepositRecord[];
   balances: WalletBalance[];
+  companyInventory?: CompanyInventoryItem[];
   ledgerTransactions: LedgerTransaction[];
   txId: string;
   entryId: string;
@@ -711,6 +713,20 @@ export function fulfilManualPurchaseOrderRecord(params: {
 }): EngineResult<{
   updatedOrder: ManualPurchaseOrder;
   updatedBalances: WalletBalance[];
+  updatedCompanyInventory?: CompanyInventoryItem[];
+  newInventoryMovement?: {
+    id: string;
+    assetSymbol: string;
+    movementType: 'trade_debit';
+    bucket: 'available';
+    deltaAmount: number;
+    balanceAfter: number;
+    referenceId: string;
+    idempotencyKey: string;
+    summary: string;
+    createdBy: string;
+    createdAt: string;
+  };
   newTransaction: LedgerTransaction;
   newEntry: LedgerEntry;
 }> {
@@ -759,8 +775,34 @@ export function fulfilManualPurchaseOrderRecord(params: {
     };
   }
 
-  if (!order.paymentTxHash?.trim()) {
-    return { ok: false, error: 'Missing payment transaction hash on approved order.' };
+  if (!order.paymentTxHash?.trim() || !order.paymentSubmittedAt) {
+    return { ok: false, error: 'Missing verified payment submission on approved order.' };
+  }
+
+  const checklist = order.verificationChecklist;
+  if (
+    !checklist.txHashChecked ||
+    !checklist.addressMatched ||
+    !checklist.networkMatched ||
+    !checklist.amountVerified ||
+    !checklist.duplicateClear
+  ) {
+    return {
+      ok: false,
+      error: 'All five payment verification checks must be confirmed before fulfilment.',
+    };
+  }
+
+  if (
+    order.actualAmountSent === null ||
+    !Number.isFinite(order.actualAmountSent) ||
+    order.actualAmountSent <= 0 ||
+    order.actualAmountSent + 1e-8 < order.totalPaymentAmount
+  ) {
+    return {
+      ok: false,
+      error: `Verified payment amount (${order.actualAmountSent ?? 0} ${order.paymentAsset}) is below required order payment (${order.totalPaymentAmount} ${order.paymentAsset}).`,
+    };
   }
 
   if (
@@ -778,20 +820,94 @@ export function fulfilManualPurchaseOrderRecord(params: {
     };
   }
 
-  const finalAmount =
-    params.finalCryptoAmount !== undefined
-      ? roundAmount(Number(params.finalCryptoAmount), 8)
-      : order.estimatedCryptoAmount;
-  const finalFee =
-    params.finalFeeUsdt !== undefined
-      ? roundAmount(Number(params.finalFeeUsdt), 8)
-      : order.estimatedFeeUsdt;
+  if (params.finalCryptoAmount !== undefined) {
+    const requestedFinal = roundAmount(Number(params.finalCryptoAmount), 8);
+    if (
+      !Number.isFinite(requestedFinal) ||
+      requestedFinal <= 0 ||
+      Math.abs(requestedFinal - order.estimatedCryptoAmount) > 1e-8
+    ) {
+      return {
+        ok: false,
+        error: `Final crypto amount cannot override the verified quoted quantity (${order.estimatedCryptoAmount} ${order.baseAsset}).`,
+      };
+    }
+  }
+
+  if (params.finalFeeUsdt !== undefined) {
+    const requestedFee = roundAmount(Number(params.finalFeeUsdt), 8);
+    if (
+      !Number.isFinite(requestedFee) ||
+      requestedFee < 0 ||
+      Math.abs(requestedFee - order.estimatedFeeUsdt) > 1e-8
+    ) {
+      return {
+        ok: false,
+        error: `Final fee cannot override the verified quoted fee (${order.estimatedFeeUsdt} USDT).`,
+      };
+    }
+  }
+
+  const finalAmount = order.estimatedCryptoAmount;
+  const finalFee = order.estimatedFeeUsdt;
 
   if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
     return { ok: false, error: 'Final credited crypto quantity must be positive.' };
   }
   if (!Number.isFinite(finalFee) || finalFee < 0) {
     return { ok: false, error: 'Final fee cannot be negative.' };
+  }
+
+  let updatedCompanyInventory: CompanyInventoryItem[] | undefined;
+  let newInventoryMovement:
+    | {
+        id: string;
+        assetSymbol: string;
+        movementType: 'trade_debit';
+        bucket: 'available';
+        deltaAmount: number;
+        balanceAfter: number;
+        referenceId: string;
+        idempotencyKey: string;
+        summary: string;
+        createdBy: string;
+        createdAt: string;
+      }
+    | undefined;
+
+  if (params.companyInventory !== undefined) {
+    const invRow = params.companyInventory.find((i) => i.assetSymbol === order.baseAsset);
+    if (!invRow || !invRow.tradingEnabled) {
+      return {
+        ok: false,
+        error: `Company inventory for ${order.baseAsset} is unavailable or disabled.`,
+      };
+    }
+    if (invRow.availableAmount + 1e-12 < finalAmount) {
+      return {
+        ok: false,
+        error: `Insufficient company inventory for ${order.baseAsset} (${invRow.availableAmount} available, ${finalAmount} required).`,
+      };
+    }
+    const nextInvAvail = roundAmount(Math.max(0, invRow.availableAmount - finalAmount), 8);
+    updatedCompanyInventory = params.companyInventory.map((i) =>
+      i.assetSymbol === order.baseAsset
+        ? { ...i, availableAmount: nextInvAvail, updatedAt: params.nowIso }
+        : i
+    );
+    newInventoryMovement = {
+      id: `im-${order.id}`,
+      assetSymbol: order.baseAsset,
+      movementType: 'trade_debit',
+      bucket: 'available',
+      deltaAmount: -finalAmount,
+      balanceAfter: nextInvAvail,
+      referenceId: order.id,
+      idempotencyKey: `mpo-inv-deb-${order.id}`,
+      summary: `Manual purchase ${order.orderRef} fulfilled: debited ${finalAmount} ${order.baseAsset} from company inventory`,
+      createdBy: params.adminUserId,
+      createdAt: params.nowIso,
+    };
   }
 
   const currentBal = params.balances.find(
@@ -887,6 +1003,8 @@ export function fulfilManualPurchaseOrderRecord(params: {
     data: {
       updatedOrder,
       updatedBalances,
+      updatedCompanyInventory,
+      newInventoryMovement,
       newTransaction,
       newEntry,
     },

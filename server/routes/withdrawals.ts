@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
 import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
+import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
 import { getSupabaseAdminClient, getSupabaseAuthClient } from '../supabase';
 import { verifyTotpCode } from '../services/totp';
 import {
@@ -257,10 +258,16 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
       return;
     }
 
-    const cleanedIdem =
-      typeof idempotencyKey === 'string' && idempotencyKey.trim()
-        ? idempotencyKey.trim()
-        : `wd-req-${crypto.randomUUID()}`;
+    const idem = extractIdempotencyKey(req);
+    if (!idem || !idem.ok) {
+      res.status(idem?.status ?? 400).json({
+        ok: false,
+        code: idem?.code ?? 'VALIDATION_ERROR',
+        message: idem?.message ?? 'idempotencyKey is required.',
+      });
+      return;
+    }
+    const cleanedIdem = idem.key;
 
     // Best-effort live USDT valuation for risk tiering; if unavailable for non-USDT, escalate to dual approval
     let estimatedUsdtPrice = cleanedAsset === 'USDT' ? 1 : 0;
@@ -275,24 +282,39 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
     }
 
     try {
-      const outcome = await runInTx(async (client) => {
-        await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
+      const idemOutcome = await runInTx(async (client) => {
+        return executeWithIdempotency({
+          client,
+          scope: 'withdrawal_submit',
+          actorId: actor.userId,
+          idempotencyKey: cleanedIdem,
+          payload: {
+            assetSymbol: cleanedAsset,
+            networkCode: cleanedNet,
+            destinationAddress: cleanedAddr,
+            memoOrTag: cleanedMemo,
+            grossAmount: scaledToFixed(roundScaled(grossScaled, 8), 8),
+          },
+          run: async () => {
+            await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
 
-        const existingRes = await client.query(
-          `SELECT * FROM public.withdrawals WHERE idempotency_key = $1 LIMIT 1`,
-          [cleanedIdem]
-        );
-        if (existingRes.rows.length > 0) {
-          const existing = existingRes.rows[0];
-          if (String(existing.user_id) !== actor.userId) {
-            return { status: 409, code: 'CONFLICT', message: 'Idempotency key belongs to another account.' } as const;
-          }
-          const approvalsMap = await loadApprovalsMap(client, [String(existing.id)]);
-          return {
-            status: 200,
-            data: mapWithdrawalRow(existing, approvalsMap.get(String(existing.id)) ?? []),
-          } as const;
-        }
+            const existingRes = await client.query(
+              `SELECT * FROM public.withdrawals WHERE idempotency_key = $1 LIMIT 1`,
+              [cleanedIdem]
+            );
+            if (existingRes.rows.length > 0) {
+              const existing = existingRes.rows[0];
+              if (String(existing.user_id) !== actor.userId) {
+                return { status: 409, code: 'CONFLICT', message: 'Idempotency key belongs to another account.' } as const;
+              }
+              const approvalsMap = await loadApprovalsMap(client, [String(existing.id)]);
+              const wdData = mapWithdrawalRow(existing, approvalsMap.get(String(existing.id)) ?? []);
+              return {
+                status: 200,
+                data: wdData,
+                responseBody: { ok: true, data: wdData },
+              } as const;
+            }
 
         const [profRes, netRes] = await Promise.all([
           client.query<{
@@ -577,12 +599,30 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           ]
         );
 
-        return {
-          status: 201,
-          data: mapWithdrawalRow(wdInsert.rows[0], []),
-        } as const;
+            const createdWd = mapWithdrawalRow(wdInsert.rows[0], []);
+            return {
+              status: 201,
+              data: createdWd,
+              responseBody: { ok: true, data: createdWd },
+            } as const;
+          },
+        });
       });
 
+      if (idemOutcome.kind === 'replay') {
+        res.status(idemOutcome.status).json(idemOutcome.body);
+        return;
+      }
+      if (idemOutcome.kind === 'conflict') {
+        res.status(idemOutcome.status).json({
+          ok: false,
+          code: idemOutcome.code,
+          message: idemOutcome.message,
+        });
+        return;
+      }
+
+      const outcome = idemOutcome.result;
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
@@ -613,15 +653,31 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
         res.status(404).json({ ok: false, code: 'NOT_FOUND', message: 'Withdrawal record not found.' });
         return;
       }
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey is required.',
+        });
+        return;
+      }
 
       try {
-        const outcome = await runInTx(async (client) => {
-          await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
+        const idemOutcome = await runInTx(async (client) => {
+          return executeWithIdempotency({
+            client,
+            scope: 'withdrawal_cancel',
+            actorId: actor.userId,
+            idempotencyKey: idem.key,
+            payload: { withdrawalId: wdId },
+            run: async () => {
+              await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
 
-          const wdRes = await client.query(
-            `SELECT * FROM public.withdrawals WHERE id = $1 AND user_id = $2 FOR UPDATE`,
-            [wdId, actor.userId]
-          );
+              const wdRes = await client.query(
+                `SELECT * FROM public.withdrawals WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+                [wdId, actor.userId]
+              );
           const wd = wdRes.rows[0];
           if (!wd) {
             return { status: 404, code: 'NOT_FOUND', message: 'Withdrawal record not found.' } as const;
@@ -706,13 +762,31 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
             ]
           );
 
-          const approvalsMap = await loadApprovalsMap(client, [wdId]);
-          return {
-            status: 200,
-            data: mapWithdrawalRow(updatedWd.rows[0], approvalsMap.get(wdId) ?? []),
-          } as const;
+              const approvalsMap = await loadApprovalsMap(client, [wdId]);
+              const cancelledWd = mapWithdrawalRow(updatedWd.rows[0], approvalsMap.get(wdId) ?? []);
+              return {
+                status: 200,
+                data: cancelledWd,
+                responseBody: { ok: true, data: cancelledWd },
+              } as const;
+            },
+          });
         });
 
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({
+            ok: false,
+            code: idemOutcome.code,
+            message: idemOutcome.message,
+          });
+          return;
+        }
+
+        const outcome = idemOutcome.result;
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
@@ -789,16 +863,33 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
         return;
       }
 
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey is required.',
+        });
+        return;
+      }
+
       try {
-        const outcome = await runInTx(async (client) => {
-          const preRes = await client.query<{ user_id: string }>(
-            `SELECT user_id FROM public.withdrawals WHERE id = $1`,
-            [wdId]
-          );
-          if (preRes.rows.length === 0) {
-            return { status: 404, code: 'NOT_FOUND', message: 'Withdrawal record not found.' } as const;
-          }
-          const ownerUserId = String(preRes.rows[0].user_id);
+        const idemOutcome = await runInTx(async (client) => {
+          return executeWithIdempotency({
+            client,
+            scope: 'withdrawal_review',
+            actorId: actor.userId,
+            idempotencyKey: idem.key,
+            payload: { withdrawalId: wdId, decision: normalizedDecision, note: cleanedNote },
+            run: async () => {
+              const preRes = await client.query<{ user_id: string }>(
+                `SELECT user_id FROM public.withdrawals WHERE id = $1`,
+                [wdId]
+              );
+              if (preRes.rows.length === 0) {
+                return { status: 404, code: 'NOT_FOUND', message: 'Withdrawal record not found.' } as const;
+              }
+              const ownerUserId = String(preRes.rows[0].user_id);
 
           await client.query('SELECT public.acquire_user_account_lock($1)', [ownerUserId]);
 
@@ -933,9 +1024,11 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
             );
 
             const approvalsMap = await loadApprovalsMap(client, [wdId]);
+            const rejectedWd = mapWithdrawalRow(updatedWd.rows[0], approvalsMap.get(wdId) ?? []);
             return {
               status: 200,
-              data: mapWithdrawalRow(updatedWd.rows[0], approvalsMap.get(wdId) ?? []),
+              data: rejectedWd,
+              responseBody: { ok: true, data: rejectedWd },
             } as const;
           }
 
@@ -987,12 +1080,30 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           }
 
           const approvalsMap = await loadApprovalsMap(client, [wdId]);
+          const reviewedWd = mapWithdrawalRow(updatedWd.rows[0], approvalsMap.get(wdId) ?? []);
           return {
             status: 200,
-            data: mapWithdrawalRow(updatedWd.rows[0], approvalsMap.get(wdId) ?? []),
+            data: reviewedWd,
+            responseBody: { ok: true, data: reviewedWd },
           } as const;
+            },
+          });
         });
 
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({
+            ok: false,
+            code: idemOutcome.code,
+            message: idemOutcome.message,
+          });
+          return;
+        }
+
+        const outcome = idemOutcome.result;
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
@@ -1028,16 +1139,33 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           ? req.body.reason.trim()
           : 'Returned to customer available balance by finance administration';
 
+      const idem = extractIdempotencyKey(req);
+      if (!idem || !idem.ok) {
+        res.status(idem?.status ?? 400).json({
+          ok: false,
+          code: idem?.code ?? 'VALIDATION_ERROR',
+          message: idem?.message ?? 'idempotencyKey is required.',
+        });
+        return;
+      }
+
       try {
-        const outcome = await runInTx(async (client) => {
-          const preRes = await client.query<{ user_id: string }>(
-            `SELECT user_id FROM public.withdrawals WHERE id = $1`,
-            [wdId]
-          );
-          if (preRes.rows.length === 0) {
-            return { status: 404, code: 'NOT_FOUND', message: 'Withdrawal record not found.' } as const;
-          }
-          const ownerUserId = String(preRes.rows[0].user_id);
+        const idemOutcome = await runInTx(async (client) => {
+          return executeWithIdempotency({
+            client,
+            scope: 'withdrawal_refund',
+            actorId: actor.userId,
+            idempotencyKey: idem.key,
+            payload: { withdrawalId: wdId, reason },
+            run: async () => {
+              const preRes = await client.query<{ user_id: string }>(
+                `SELECT user_id FROM public.withdrawals WHERE id = $1`,
+                [wdId]
+              );
+              if (preRes.rows.length === 0) {
+                return { status: 404, code: 'NOT_FOUND', message: 'Withdrawal record not found.' } as const;
+              }
+              const ownerUserId = String(preRes.rows[0].user_id);
 
           await client.query('SELECT public.acquire_user_account_lock($1)', [ownerUserId]);
 
@@ -1154,12 +1282,30 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           );
 
           const approvalsMap = await loadApprovalsMap(client, [wdId]);
+          const refundedWd = mapWithdrawalRow(updatedWd.rows[0], approvalsMap.get(wdId) ?? []);
           return {
             status: 200,
-            data: mapWithdrawalRow(updatedWd.rows[0], approvalsMap.get(wdId) ?? []),
+            data: refundedWd,
+            responseBody: { ok: true, data: refundedWd },
           } as const;
+            },
+          });
         });
 
+        if (idemOutcome.kind === 'replay') {
+          res.status(idemOutcome.status).json(idemOutcome.body);
+          return;
+        }
+        if (idemOutcome.kind === 'conflict') {
+          res.status(idemOutcome.status).json({
+            ok: false,
+            code: idemOutcome.code,
+            message: idemOutcome.message,
+          });
+          return;
+        }
+
+        const outcome = idemOutcome.result;
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
