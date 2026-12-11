@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
+  Check,
+  Copy,
   Eye,
   EyeOff,
   ReceiptText,
@@ -17,10 +19,550 @@ import {
   SearchInput,
   WithdrawalStatusLabel,
 } from '../../components/ui/CommonPrimitives';
-import { useAppState } from '../../context/AppStateContext';
+import { useAppState, type ActionResult } from '../../context/AppStateContext';
+import type {
+  AccountStatus,
+  DepositAddress,
+  DepositRecord,
+  NetworkConfig,
+} from '../../types/domain';
+import { getDepositNetworkGuidance } from '../../utils/depositGuidance';
 import { previewWithdrawal } from '../../utils/exchangeEngine';
 import { filterAndSortWalletAssets } from '../../utils/walletWorkspace';
 import { formatQty, formatUsdt, roundAmount } from '../../utils/tradingMath';
+
+export interface WalletDepositTabProps {
+  accountStatus: AccountStatus;
+  networks: NetworkConfig[];
+  depositAddresses: DepositAddress[];
+  deposits: DepositRecord[];
+  initialAsset?: string;
+  requestDepositAddress: (payload: {
+    assetSymbol: string;
+    networkCode: string;
+  }) => Promise<ActionResult>;
+  submitDeposit: (payload: {
+    assetSymbol: string;
+    networkCode: string;
+    amount: number;
+    txHash: string;
+  }) => Promise<ActionResult>;
+}
+
+export const WalletDepositTab: React.FC<WalletDepositTabProps> = ({
+  accountStatus,
+  networks,
+  depositAddresses,
+  deposits,
+  initialAsset,
+  requestDepositAddress,
+  submitDeposit,
+}) => {
+  const [depositMethod, setDepositMethod] = useState<'crypto'>('crypto');
+  const depositAssets = useMemo(() => {
+    const syms = Array.from(new Set(networks.map((n) => n.assetSymbol)));
+    return syms.length > 0 ? syms : ['USDT', 'BTC', 'ETH', 'SOL'];
+  }, [networks]);
+
+  const resolvedInitialAsset =
+    initialAsset && depositAssets.includes(initialAsset)
+      ? initialAsset
+      : (depositAssets[0] ?? 'USDT');
+
+  const [depAsset, setDepAsset] = useState<string>(resolvedInitialAsset);
+  const lastInitialAssetRef = useRef<string | undefined>(initialAsset);
+
+  const depNetworks = useMemo(
+    () => networks.filter((n) => n.assetSymbol === depAsset),
+    [networks, depAsset]
+  );
+  const [depNetworkCode, setDepNetworkCode] = useState<string>(depNetworks[0]?.code ?? '');
+
+  useEffect(() => {
+    if (
+      initialAsset &&
+      initialAsset !== lastInitialAssetRef.current &&
+      depositAssets.includes(initialAsset)
+    ) {
+      lastInitialAssetRef.current = initialAsset;
+      setDepAsset(initialAsset);
+      const match = networks.find((n) => n.assetSymbol === initialAsset);
+      setDepNetworkCode(match?.code ?? '');
+    }
+  }, [initialAsset, depositAssets, networks]);
+
+  useEffect(() => {
+    const fallbackCode = depNetworks[0]?.code ?? '';
+    if (!depNetworks.some((n) => n.code === depNetworkCode) && depNetworkCode !== fallbackCode) {
+      setDepNetworkCode(fallbackCode);
+    }
+  }, [depNetworks, depNetworkCode]);
+
+  const [depAmountInput, setDepAmountInput] = useState('');
+  const [depTxHashInput, setDepTxHashInput] = useState('');
+  const [depSubmitting, setDepSubmitting] = useState(false);
+  const [depSubmitFeedback, setDepSubmitFeedback] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
+  const [depLoading, setDepLoading] = useState(false);
+  const [depFeedback, setDepFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedField, setCopiedField] = useState<'address' | 'memo' | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const activeDepNetwork =
+    depNetworks.find((n) => n.code === depNetworkCode) ?? depNetworks[0];
+  const assignedDepositAddress = depositAddresses.find(
+    (d) => d.assetSymbol === depAsset && d.networkCode === depNetworkCode
+  );
+  const guidance = getDepositNetworkGuidance(activeDepNetwork, depAsset, depNetworkCode);
+
+  const handleCopyValue = async (text: string, field: 'address' | 'memo') => {
+    setCopyError(null);
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else if (typeof document !== 'undefined') {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.className = 'sr-only';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copied = document.execCommand?.('copy');
+        document.body.removeChild(textarea);
+        if (!copied) {
+          throw new Error('Clipboard copy failed');
+        }
+      } else {
+        throw new Error('Clipboard unavailable');
+      }
+      setCopiedField(field);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedField(null);
+      }, 2000);
+    } catch {
+      setCopyError('Unable to copy automatically. Please select and copy manually.');
+    }
+  };
+
+  const handleRequestDepositAddress = async () => {
+    setDepLoading(true);
+    setDepFeedback(null);
+    const res = await requestDepositAddress({
+      assetSymbol: depAsset,
+      networkCode: depNetworkCode,
+    });
+    setDepLoading(false);
+    setDepFeedback({ ok: res.ok, text: res.message });
+  };
+
+  const handleSubmitDepositForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (depSubmitting) return;
+    setDepSubmitFeedback(null);
+    setDepSubmitting(true);
+    try {
+      const res = await submitDeposit({
+        assetSymbol: depAsset,
+        networkCode: depNetworkCode,
+        amount: Number(depAmountInput),
+        txHash: depTxHashInput,
+      });
+      setDepSubmitFeedback({ ok: res.ok, text: res.message });
+      if (res.ok) {
+        setDepAmountInput('');
+        setDepTxHashInput('');
+      }
+    } finally {
+      setDepSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Deposit Method Selection Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <button
+          type="button"
+          onClick={() => setDepositMethod('crypto')}
+          className={`p-4 rounded-2xl border text-left transition-all ${
+            depositMethod === 'crypto'
+              ? 'bg-[#004AE2]/10 border-[#004AE2] text-[#004AE2] dark:text-[#60A5FA]'
+              : 'bg-white dark:bg-[#141518] border-[#E2E4E9] dark:border-[#22242A] text-[#111214] dark:text-white hover:border-[#004AE2]/50'
+          }`}
+        >
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-sm font-bold">Crypto</span>
+            <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
+              Enabled
+            </span>
+          </div>
+          <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
+            Send cryptocurrency to your assigned personal deposit address and submit your Transaction ID for review.
+          </p>
+        </button>
+
+        {[
+          { name: 'Bank Transfer', desc: 'Direct bank account rails are not connected.' },
+          { name: 'ACH', desc: 'ACH bank clearing is currently unavailable.' },
+          { name: 'Debit Card', desc: 'Card processing rails are currently unavailable.' },
+          { name: 'Wire Transfer', desc: 'Bank wire rails are currently unavailable.' },
+        ].map((rail) => (
+          <div
+            key={rail.name}
+            className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left opacity-70"
+          >
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-sm font-bold">{rail.name}</span>
+              <span className="px-2 py-0.5 rounded bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8] text-[10px] font-semibold">
+                Unavailable
+              </span>
+            </div>
+            <p className="text-xs text-[#686D76] dark:text-[#7E828A]">{rail.desc}</p>
+          </div>
+        ))}
+      </div>
+
+      <section className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold">Cryptocurrency Deposit</h2>
+            <p className="text-xs text-[#686D76] dark:text-[#7E828A] mt-0.5">
+              Choose your asset and network below. All deposits are reviewed by our team before your wallet balance is credited.
+            </p>
+          </div>
+          <span className="text-xs font-medium text-[#686D76] dark:text-[#7E828A]">
+            Manual Verification
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label htmlFor="dep-asset" className="block text-xs font-medium mb-1.5">
+              Asset
+            </label>
+            <select
+              id="dep-asset"
+              value={depAsset}
+              onChange={(e) => {
+                const nextAsset = e.target.value;
+                setDepAsset(nextAsset);
+                const firstNet = networks.find((n) => n.assetSymbol === nextAsset);
+                setDepNetworkCode(firstNet?.code ?? '');
+                setDepFeedback(null);
+                setDepSubmitFeedback(null);
+                setCopiedField(null);
+                setCopyError(null);
+              }}
+              className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
+            >
+              {depositAssets.map((sym) => (
+                <option key={sym} value={sym}>
+                  {sym}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="dep-network" className="block text-xs font-medium mb-1.5">
+              Network
+            </label>
+            <select
+              id="dep-network"
+              value={depNetworkCode}
+              onChange={(e) => {
+                setDepNetworkCode(e.target.value);
+                setDepFeedback(null);
+                setDepSubmitFeedback(null);
+                setCopiedField(null);
+                setCopyError(null);
+              }}
+              className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
+            >
+              {depNetworks.map((n) => (
+                <option key={n.id} value={n.code}>
+                  {n.code} — {n.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {activeDepNetwork && (
+          <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-3.5 text-xs">
+            <div>
+              <dt className="text-[#686D76] dark:text-[#7E828A]">Required Confirmations</dt>
+              <dd className="font-mono-num font-semibold mt-0.5">
+                {activeDepNetwork.requiredConfirmations}{' '}
+                {activeDepNetwork.requiredConfirmations === 1 ? 'confirmation' : 'confirmations'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[#686D76] dark:text-[#7E828A]">Minimum Deposit</dt>
+              <dd className="font-mono-num font-semibold mt-0.5">
+                {activeDepNetwork.minDeposit} {activeDepNetwork.assetSymbol}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[#686D76] dark:text-[#7E828A]">Destination Tag / Memo</dt>
+              <dd className="font-semibold mt-0.5">
+                {activeDepNetwork.memoRequired ? 'Required' : 'Not Required'}
+              </dd>
+            </div>
+          </dl>
+        )}
+
+        {activeDepNetwork && !activeDepNetwork.isDepositEnabled && (
+          <p role="status" className="text-xs font-medium text-[#D97706]">
+            Deposits for {depAsset} on {guidance.networkLabel} are currently disabled.
+          </p>
+        )}
+
+        {assignedDepositAddress ? (
+          <div className="space-y-4">
+            <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#004AE2]/30 dark:border-[#60A5FA]/30 p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#111214] dark:text-white">
+                    Your Personal Deposit Address
+                  </h3>
+                  <p className="text-xs font-medium text-[#004AE2] dark:text-[#60A5FA] mt-0.5">
+                    {depAsset} · {guidance.networkLabel}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyValue(assignedDepositAddress.address, 'address')}
+                  aria-label="Copy deposit address"
+                  className="inline-flex items-center gap-1.5 px-3.5 h-9 rounded-lg bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] transition-colors"
+                >
+                  {copiedField === 'address' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Copy Address</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <div className="rounded-lg bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] px-3.5 py-3">
+                <p
+                  data-testid="personal-deposit-address"
+                  className="font-mono-num text-sm sm:text-base font-semibold break-all select-all text-[#111214] dark:text-white"
+                >
+                  {assignedDepositAddress.address}
+                </p>
+              </div>
+
+              {assignedDepositAddress.memoOrTag && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] px-3.5 py-2.5 text-xs">
+                  <div>
+                    <span className="text-[#686D76] dark:text-[#7E828A]">
+                      Destination Tag / Memo:{' '}
+                    </span>
+                    <strong className="font-mono-num text-[#111214] dark:text-white select-all">
+                      {assignedDepositAddress.memoOrTag}
+                    </strong>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyValue(assignedDepositAddress.memoOrTag!, 'memo')}
+                    aria-label="Copy destination tag"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#E8EAEE] dark:bg-[#242528] text-xs font-semibold hover:opacity-90"
+                  >
+                    {copiedField === 'memo' ? (
+                      <>
+                        <Check className="w-3 h-3" aria-hidden="true" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" aria-hidden="true" />
+                        <span>Copy Tag</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {copyError && (
+                <p role="status" className="text-xs text-[#F0525E]">
+                  {copyError}
+                </p>
+              )}
+
+              <ul className="space-y-1 text-xs text-[#686D76] dark:text-[#9CA0A8] list-disc pl-4 pt-1">
+                <li>{guidance.sendOnlyInstruction}</li>
+                <li>{guidance.minimumDepositNote}</li>
+                <li>{guidance.memoInstruction}</li>
+                <li>{guidance.reviewNotice}</li>
+              </ul>
+            </div>
+
+            {/* Customer Deposit Submission Form */}
+            <form onSubmit={handleSubmitDepositForm} className="space-y-3 pt-2">
+              <div>
+                <h3 className="text-sm font-semibold">Submit Deposit Details</h3>
+                <p className="text-xs text-[#686D76] dark:text-[#7E828A] mt-1">
+                  After sending your crypto, open your sending wallet or exchange, find the transaction in your history and copy its Transaction ID (TxID) here.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="dep-amt" className="block text-xs font-medium mb-1">
+                    Amount ({depAsset})
+                  </label>
+                  <input
+                    id="dep-amt"
+                    type="number"
+                    step="any"
+                    min={activeDepNetwork?.minDeposit ?? 1}
+                    value={depAmountInput}
+                    onChange={(e) => setDepAmountInput(e.target.value)}
+                    placeholder="Enter deposit amount"
+                    required
+                    className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="dep-tx" className="block text-xs font-medium mb-1">
+                    Transaction ID
+                  </label>
+                  <input
+                    id="dep-tx"
+                    type="text"
+                    value={depTxHashInput}
+                    onChange={(e) => setDepTxHashInput(e.target.value)}
+                    placeholder="Paste your transaction ID"
+                    required
+                    className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs"
+                  />
+                </div>
+              </div>
+              <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
+                Deposits are reviewed and verified by our team before your wallet balance is credited.
+              </p>
+              <button
+                type="submit"
+                disabled={depSubmitting}
+                className="px-5 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {depSubmitting ? 'Submitting...' : 'Submit Deposit'}
+              </button>
+              {depSubmitFeedback && (
+                <p
+                  role="status"
+                  className={`text-xs font-medium ${
+                    depSubmitFeedback.ok ? 'text-[#10C478]' : 'text-[#F0525E]'
+                  }`}
+                >
+                  {depSubmitFeedback.text}
+                </p>
+              )}
+            </form>
+          </div>
+        ) : (
+          <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-[#111214] dark:text-white">
+              Personal Deposit Address Required
+            </h3>
+            <p className="text-xs text-[#686D76] dark:text-[#7E828A] leading-relaxed">
+              You need an assigned personal deposit address before sending {depAsset} on{' '}
+              {guidance.networkLabel}. Request your deposit address below, or contact support if it
+              has not been assigned to your account yet.
+            </p>
+            <button
+              type="button"
+              disabled={
+                depLoading ||
+                accountStatus !== 'active' ||
+                !activeDepNetwork?.isDepositEnabled
+              }
+              onClick={handleRequestDepositAddress}
+              className="px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              {depLoading ? 'Requesting...' : 'Request My Deposit Address'}
+            </button>
+          </div>
+        )}
+
+        {depFeedback && (
+          <p
+            role="status"
+            className={`text-xs font-medium ${
+              depFeedback.ok ? 'text-[#10C478]' : 'text-[#F0525E]'
+            }`}
+          >
+            {depFeedback.text}
+          </p>
+        )}
+      </section>
+
+      {/* Deposit History */}
+      <section className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-3">
+        <div>
+          <h2 className="text-base font-semibold">Deposit Verification History</h2>
+          <p className="text-xs text-[#686D76] dark:text-[#7E828A] mt-0.5">
+            Submitted deposits are reviewed before your wallet balance is credited.
+          </p>
+        </div>
+        {deposits.length === 0 ? (
+          <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
+            You haven’t submitted any deposits for verification yet. Your submitted deposits will appear here.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-left text-[#686D76] dark:text-[#7E828A] border-b border-[#E2E4E9] dark:border-[#22242A]">
+                  <th className="py-2 pr-3 font-medium">Asset / Network</th>
+                  <th className="py-2 pr-3 font-medium">Transaction ID</th>
+                  <th className="py-2 pr-3 font-medium text-right">Amount</th>
+                  <th className="py-2 pr-3 font-medium">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
+                {deposits.map((d) => (
+                  <tr key={d.id}>
+                    <td className="py-2.5 pr-3 font-medium whitespace-nowrap">
+                      {d.assetSymbol} ({d.networkCode})
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono-num truncate max-w-[160px]">
+                      {d.txHash}
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono-num font-semibold">
+                      {formatQty(d.amount)}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <DepositStatusLabel status={d.status} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
 
 export const WalletPage: React.FC<{
   mode?: 'wallets' | 'deposit' | 'withdraw';
@@ -63,12 +605,6 @@ export const WalletPage: React.FC<{
   const [sortField, setSortField] = useState<'symbol' | 'value' | 'change'>('value');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
 
-  const [depositMethod, setDepositMethod] = useState<'crypto'>('crypto');
-  const [depAmountInput, setDepAmountInput] = useState('');
-  const [depTxHashInput, setDepTxHashInput] = useState('');
-  const [depSubmitting, setDepSubmitting] = useState(false);
-  const [depSubmitFeedback, setDepSubmitFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-
   useEffect(() => {
     if (mode === 'withdraw') {
       setActiveTab('withdraw');
@@ -87,31 +623,7 @@ export const WalletPage: React.FC<{
     setSearchParams(tab === 'wallets' ? {} : { tab });
   };
 
-  // Deposit state
-  const depositAssets = useMemo(() => {
-    const syms = Array.from(new Set(networks.map((n) => n.assetSymbol)));
-    return syms.length > 0 ? syms : ['USDT', 'BTC', 'ETH', 'SOL'];
-  }, [networks]);
-
   const urlAsset = searchParams.get('asset')?.toUpperCase();
-  const initialDepAsset = urlAsset && depositAssets.includes(urlAsset) ? urlAsset : (depositAssets[0] ?? 'USDT');
-
-  const [depAsset, setDepAsset] = useState<string>(initialDepAsset);
-  const depNetworks = useMemo(
-    () => networks.filter((n) => n.assetSymbol === depAsset),
-    [networks, depAsset]
-  );
-  const [depNetworkCode, setDepNetworkCode] = useState<string>(
-    depNetworks[0]?.code ?? 'TRC-20'
-  );
-  useEffect(() => {
-    if (!depNetworks.some((n) => n.code === depNetworkCode)) {
-      setDepNetworkCode(depNetworks[0]?.code ?? '');
-    }
-  }, [depNetworks, depNetworkCode]);
-
-  const [depLoading, setDepLoading] = useState(false);
-  const [depFeedback, setDepFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Withdrawal state
   const withdrawalAssets = useMemo(() => {
@@ -124,11 +636,8 @@ export const WalletPage: React.FC<{
   useEffect(() => {
     if (urlAsset && withdrawalAssets.includes(urlAsset)) {
       setWdAsset(urlAsset);
-      if (depositAssets.includes(urlAsset)) {
-        setDepAsset(urlAsset);
-      }
     }
-  }, [urlAsset, withdrawalAssets, depositAssets]);
+  }, [urlAsset, withdrawalAssets]);
 
   const wdNetworks = useMemo(
     () => networks.filter((n) => n.assetSymbol === wdAsset),
@@ -189,12 +698,6 @@ export const WalletPage: React.FC<{
     [currentUserBalances, marketPrices]
   );
 
-  const activeDepNetwork =
-    depNetworks.find((n) => n.code === depNetworkCode) ?? depNetworks[0];
-  const assignedDepositAddress = currentUserDepositAddresses.find(
-    (d) => d.assetSymbol === depAsset && d.networkCode === depNetworkCode
-  );
-
   const activeWdNetwork =
     wdNetworks.find((n) => n.code === wdNetworkCode) ?? wdNetworks[0];
   const wdBalanceRow = currentUserBalances.find((b) => b.assetSymbol === wdAsset);
@@ -244,39 +747,6 @@ export const WalletPage: React.FC<{
       </CustomerLayout>
     );
   }
-
-  const handleRequestDepositAddress = async () => {
-    setDepLoading(true);
-    setDepFeedback(null);
-    const res = await requestDepositAddress({
-      assetSymbol: depAsset,
-      networkCode: depNetworkCode,
-    });
-    setDepLoading(false);
-    setDepFeedback({ ok: res.ok, text: res.message });
-  };
-
-  const handleSubmitDepositForm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (depSubmitting) return;
-    setDepSubmitFeedback(null);
-    setDepSubmitting(true);
-    try {
-      const res = await submitDeposit({
-        assetSymbol: depAsset,
-        networkCode: depNetworkCode,
-        amount: Number(depAmountInput),
-        txHash: depTxHashInput,
-      });
-      setDepSubmitFeedback({ ok: res.ok, text: res.message });
-      if (res.ok) {
-        setDepAmountInput('');
-        setDepTxHashInput('');
-      }
-    } finally {
-      setDepSubmitting(false);
-    }
-  };
 
   const handleSubmitWithdrawal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -579,267 +1049,15 @@ export const WalletPage: React.FC<{
 
         {/* Tab 2: Deposit Experience */}
         {activeTab === 'deposit' && (
-          <div className="space-y-6">
-            {/* Deposit Method Selection Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-              <button
-                type="button"
-                onClick={() => setDepositMethod('crypto')}
-                className={`p-4 rounded-2xl border text-left transition-all ${
-                  depositMethod === 'crypto'
-                    ? 'bg-[#004AE2]/10 border-[#004AE2] text-[#004AE2] dark:text-[#60A5FA]'
-                    : 'bg-white dark:bg-[#141518] border-[#E2E4E9] dark:border-[#22242A] text-[#111214] dark:text-white hover:border-[#004AE2]/50'
-                }`}
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-sm font-bold">Crypto</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#10C478]/15 text-[#10C478] text-[10px] font-semibold">
-                    Enabled
-                  </span>
-                </div>
-                <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Deposit cryptocurrency to an address assigned to your account.
-                </p>
-              </button>
-
-              {[
-                { name: 'Bank Transfer', desc: 'Direct bank account rails are not connected.' },
-                { name: 'ACH', desc: 'ACH bank clearing is currently unavailable.' },
-                { name: 'Debit Card', desc: 'Card processing rails are currently unavailable.' },
-                { name: 'Wire Transfer', desc: 'Bank wire rails are currently unavailable.' },
-              ].map((rail) => (
-                <div
-                  key={rail.name}
-                  className="p-4 rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] text-left opacity-70"
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-sm font-bold">{rail.name}</span>
-                    <span className="px-2 py-0.5 rounded bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8] text-[10px] font-semibold">
-                      Unavailable
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#686D76] dark:text-[#7E828A]">{rail.desc}</p>
-                </div>
-              ))}
-            </div>
-
-            <section className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-base font-semibold">Cryptocurrency Deposit</h2>
-                <span className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  Custody Vault Provisioning
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label htmlFor="dep-asset" className="block text-xs font-medium mb-1.5">
-                    Asset
-                  </label>
-                  <select
-                    id="dep-asset"
-                    value={depAsset}
-                    onChange={(e) => {
-                      setDepAsset(e.target.value);
-                      setDepFeedback(null);
-                    }}
-                    className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
-                  >
-                    {depositAssets.map((sym) => (
-                      <option key={sym} value={sym}>
-                        {sym}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="dep-network" className="block text-xs font-medium mb-1.5">
-                    Network
-                  </label>
-                  <select
-                    id="dep-network"
-                    value={depNetworkCode}
-                    onChange={(e) => {
-                      setDepNetworkCode(e.target.value);
-                      setDepFeedback(null);
-                    }}
-                    className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm"
-                  >
-                    {depNetworks.map((n) => (
-                      <option key={n.id} value={n.code}>
-                        {n.code} — {n.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {activeDepNetwork && (
-                <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-3.5 text-xs">
-                  <div>
-                    <dt className="text-[#686D76] dark:text-[#7E828A]">Required Confirmations</dt>
-                    <dd className="font-mono-num font-semibold mt-0.5">
-                      {activeDepNetwork.requiredConfirmations} blocks
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[#686D76] dark:text-[#7E828A]">Minimum Deposit</dt>
-                    <dd className="font-mono-num font-semibold mt-0.5">
-                      {activeDepNetwork.minDeposit} {activeDepNetwork.assetSymbol}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[#686D76] dark:text-[#7E828A]">Destination Tag / Memo</dt>
-                    <dd className="font-semibold mt-0.5">
-                      {activeDepNetwork.memoRequired ? 'Mandatory' : 'Not Required'}
-                    </dd>
-                  </div>
-                </dl>
-              )}
-
-              {assignedDepositAddress ? (
-                <div className="space-y-4">
-                  <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-4 space-y-2 text-xs">
-                    <p className="text-[#686D76] dark:text-[#7E828A]">
-                      Assigned {depAsset} ({depNetworkCode}) Custody Deposit Address
-                    </p>
-                    <p className="font-mono-num text-sm font-semibold break-all text-[#111214] dark:text-white">
-                      {assignedDepositAddress.address}
-                    </p>
-                    {assignedDepositAddress.memoOrTag && (
-                      <p className="font-mono-num">
-                        Destination Tag: <strong>{assignedDepositAddress.memoOrTag}</strong>
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Customer Deposit Submission Form */}
-                  <form onSubmit={handleSubmitDepositForm} className="space-y-3 pt-2">
-                    <h3 className="text-sm font-semibold">Submit Deposit Transaction Reference</h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label htmlFor="dep-amt" className="block text-xs font-medium mb-1">
-                          Amount ({depAsset})
-                        </label>
-                        <input
-                          id="dep-amt"
-                          type="number"
-                          step="any"
-                          min={activeDepNetwork?.minDeposit ?? 1}
-                          value={depAmountInput}
-                          onChange={(e) => setDepAmountInput(e.target.value)}
-                          placeholder="e.g. 100"
-                          required
-                          className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="dep-tx" className="block text-xs font-medium mb-1">
-                          Transaction Hash (TxID)
-                        </label>
-                        <input
-                          id="dep-tx"
-                          type="text"
-                          value={depTxHashInput}
-                          onChange={(e) => setDepTxHashInput(e.target.value)}
-                          placeholder="0x..."
-                          required
-                          className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs"
-                        />
-                      </div>
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={depSubmitting}
-                      className="px-5 h-10 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
-                    >
-                      {depSubmitting ? 'Submitting...' : 'Submit Deposit for Verification'}
-                    </button>
-                    {depSubmitFeedback && (
-                      <p
-                        role="status"
-                        className={`text-xs font-medium ${
-                          depSubmitFeedback.ok ? 'text-[#10C478]' : 'text-[#F0525E]'
-                        }`}
-                      >
-                        {depSubmitFeedback.text}
-                      </p>
-                    )}
-                  </form>
-                </div>
-              ) : (
-                <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-5 space-y-3">
-                  <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                    Deposit addresses are assigned per customer by custody operations. Request an assignment or contact an administrator if your address is not yet listed.
-                  </p>
-                  <button
-                    type="button"
-                    disabled={
-                      depLoading ||
-                      currentProfile.accountStatus !== 'active' ||
-                      !activeDepNetwork?.isDepositEnabled
-                    }
-                    onClick={handleRequestDepositAddress}
-                    className="px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
-                  >
-                    {depLoading ? 'Requesting...' : 'Assign Custody Deposit Address'}
-                  </button>
-                </div>
-              )}
-
-              {depFeedback && (
-                <p
-                  role="status"
-                  className={`text-xs font-medium ${
-                    depFeedback.ok ? 'text-[#10C478]' : 'text-[#F0525E]'
-                  }`}
-                >
-                  {depFeedback.text}
-                </p>
-              )}
-            </section>
-
-            {/* Deposit History */}
-            <section className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-3">
-              <h2 className="text-base font-semibold">Deposit Verification History</h2>
-              {currentUserDeposits.length === 0 ? (
-                <p className="text-xs text-[#686D76] dark:text-[#7E828A]">
-                  No blockchain deposits detected for this account yet.
-                </p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="text-left text-[#686D76] dark:text-[#7E828A] border-b border-[#E2E4E9] dark:border-[#22242A]">
-                        <th className="py-2 pr-3 font-medium">Asset / Network</th>
-                        <th className="py-2 pr-3 font-medium">Tx Hash</th>
-                        <th className="py-2 pr-3 font-medium text-right">Amount</th>
-                        <th className="py-2 pr-3 font-medium">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
-                      {currentUserDeposits.map((d) => (
-                        <tr key={d.id}>
-                          <td className="py-2.5 pr-3 font-medium whitespace-nowrap">
-                            {d.assetSymbol} ({d.networkCode})
-                          </td>
-                          <td className="py-2.5 pr-3 font-mono-num truncate max-w-[160px]">
-                            {d.txHash}
-                          </td>
-                          <td className="py-2.5 pr-3 text-right font-mono-num font-semibold">
-                            {formatQty(d.amount)}
-                          </td>
-                          <td className="py-2.5 pr-3">
-                            <DepositStatusLabel status={d.status} />
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </div>
+          <WalletDepositTab
+            accountStatus={currentProfile.accountStatus}
+            networks={networks}
+            depositAddresses={currentUserDepositAddresses}
+            deposits={currentUserDeposits}
+            initialAsset={urlAsset}
+            requestDepositAddress={requestDepositAddress}
+            submitDeposit={submitDeposit}
+          />
         )}
 
         {/* Tab 3: Withdrawal Request & Operations Review */}
