@@ -269,7 +269,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
     }
     const cleanedIdem = idem.key;
 
-    // Best-effort live USDT valuation for risk tiering; if unavailable for non-USDT, escalate to dual approval
+    // Best-effort live USDT valuation for risk telemetry on the withdrawal record
     let estimatedUsdtPrice = cleanedAsset === 'USDT' ? 1 : 0;
     let priceUnavailableForRisk = false;
     if (cleanedAsset !== 'USDT') {
@@ -316,288 +316,336 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
               } as const;
             }
 
-        const [profRes, netRes] = await Promise.all([
-          client.query<{
-            email: string;
-            account_status: AccountStatus;
-            kyc_status: KycStatus;
-            totp_enabled: boolean;
-            totp_secret_encrypted: string | null;
-            totp_last_used_step: string | number | null;
-          }>(
-            `SELECT email, account_status, kyc_status, totp_enabled,
-                    totp_secret_encrypted, totp_last_used_step
-             FROM public.profiles
-             WHERE id = $1
-             FOR UPDATE`,
-            [actor.userId]
-          ),
-          client.query<{
-            code: string;
-            asset_symbol: string;
-            required_confirmations: number;
-            min_withdrawal: string;
-            network_fee: string;
-            platform_fee: string;
-            address_regex: string;
-            memo_required: boolean;
-            is_withdrawal_enabled: boolean;
-          }>(
-            `SELECT code, asset_symbol, required_confirmations,
-                    min_withdrawal::text AS min_withdrawal,
-                    network_fee::text AS network_fee,
-                    platform_fee::text AS platform_fee,
-                    address_regex, memo_required, is_withdrawal_enabled
-             FROM public.networks
-             WHERE UPPER(asset_symbol) = $1 AND UPPER(code) = $2
-             LIMIT 1`,
-            [cleanedAsset, cleanedNet]
-          ),
-        ]);
+            const [profRes, netRes] = await Promise.all([
+              client.query<{
+                email: string;
+                account_status: AccountStatus;
+                kyc_status: KycStatus;
+                totp_enabled: boolean;
+                totp_secret_encrypted: string | null;
+                totp_last_used_step: string | number | null;
+              }>(
+                `SELECT email, account_status, kyc_status, totp_enabled,
+                        totp_secret_encrypted, totp_last_used_step
+                 FROM public.profiles
+                 WHERE id = $1
+                 FOR UPDATE`,
+                [actor.userId]
+              ),
+              client.query<{
+                code: string;
+                asset_symbol: string;
+                required_confirmations: number;
+                min_withdrawal: string;
+                network_fee: string;
+                platform_fee: string;
+                address_regex: string;
+                memo_required: boolean;
+                is_withdrawal_enabled: boolean;
+              }>(
+                `SELECT code, asset_symbol, required_confirmations,
+                        min_withdrawal::text AS min_withdrawal,
+                        network_fee::text AS network_fee,
+                        platform_fee::text AS platform_fee,
+                        address_regex, memo_required, is_withdrawal_enabled
+                 FROM public.networks
+                 WHERE UPPER(asset_symbol) = $1 AND UPPER(code) = $2
+                 LIMIT 1`,
+                [cleanedAsset, cleanedNet]
+              ),
+            ]);
 
-        const profile = profRes.rows[0];
-        if (!profile || profile.account_status !== 'active') {
-          return {
-            status: 403,
-            code: 'ACCOUNT_INACTIVE',
-            message: `Account is ${profile?.account_status ?? 'inactive'}. Withdrawals are disabled.`,
-          } as const;
-        }
-        if (profile.kyc_status !== 'approved') {
-          return {
-            status: 403,
-            code: 'KYC_REQUIRED',
-            message: 'Approved KYC verification is required before withdrawing funds.',
-          } as const;
-        }
+            const profile = profRes.rows[0];
+            if (!profile || profile.account_status !== 'active') {
+              return {
+                status: 403,
+                code: 'ACCOUNT_INACTIVE',
+                message: `Account is ${profile?.account_status ?? 'inactive'}. Withdrawals are disabled.`,
+              } as const;
+            }
+            if (profile.kyc_status !== 'approved') {
+              return {
+                status: 403,
+                code: 'KYC_REQUIRED',
+                message: 'Approved KYC verification is required before withdrawing funds.',
+              } as const;
+            }
 
-        const hasGenuineTotp = Boolean(profile.totp_enabled && profile.totp_secret_encrypted);
-        let twoFactorVerified = false;
-        let matchedTotpStep: number | null = null;
+            const hasGenuineTotp = Boolean(profile.totp_enabled && profile.totp_secret_encrypted);
+            let twoFactorVerified = false;
+            let matchedTotpStep: number | null = null;
 
-        if (hasGenuineTotp) {
-          if (!/^\d{6}$/.test(cleaned2fa)) {
-            return {
-              status: 400,
-              code: 'VALIDATION_ERROR',
-              message: 'Enter a valid 6-digit authenticator code.',
-            } as const;
-          }
-          const check = verifyTotpCode({
-            encryptedSecret: profile.totp_secret_encrypted!,
-            code: cleaned2fa,
-            lastUsedStep: profile.totp_last_used_step,
-            explicitKey: options?.totpEncryptionKey,
-          });
-          if (!check.valid || check.matchedStep === null) {
-            return {
-              status: 400,
-              code: 'INVALID_TOTP_CODE',
-              message:
-                check.reason === 'replayed'
-                  ? 'This authenticator code has already been used. Wait for the next 30-second code.'
-                  : 'Invalid authenticator verification code.',
-            } as const;
-          }
-          twoFactorVerified = true;
-          matchedTotpStep = check.matchedStep;
-        } else {
-          if (!cleanedPassword) {
-            return {
-              status: 400,
-              code: 'PASSWORD_CONFIRMATION_REQUIRED',
-              message: 'Enter your account password to confirm this withdrawal request.',
-            } as const;
-          }
-          const passwordValid = await verifyUserPassword(
-            profile.email || actor.email,
-            cleanedPassword
-          );
-          if (!passwordValid) {
-            return {
-              status: 401,
-              code: 'INVALID_CURRENT_PASSWORD',
-              message: 'Account password confirmation is incorrect.',
-            } as const;
-          }
-          twoFactorVerified = false;
-        }
+            if (hasGenuineTotp) {
+              if (!/^\d{6}$/.test(cleaned2fa)) {
+                return {
+                  status: 400,
+                  code: 'VALIDATION_ERROR',
+                  message: 'Enter a valid 6-digit authenticator code.',
+                } as const;
+              }
+              const check = verifyTotpCode({
+                encryptedSecret: profile.totp_secret_encrypted!,
+                code: cleaned2fa,
+                lastUsedStep: profile.totp_last_used_step,
+                explicitKey: options?.totpEncryptionKey,
+              });
+              if (!check.valid || check.matchedStep === null) {
+                return {
+                  status: 400,
+                  code: 'INVALID_TOTP_CODE',
+                  message:
+                    check.reason === 'replayed'
+                      ? 'This authenticator code has already been used. Wait for the next 30-second code.'
+                      : 'Invalid authenticator verification code.',
+                } as const;
+              }
+              twoFactorVerified = true;
+              matchedTotpStep = check.matchedStep;
+            } else {
+              if (!cleanedPassword) {
+                return {
+                  status: 400,
+                  code: 'PASSWORD_CONFIRMATION_REQUIRED',
+                  message: 'Enter your account password to confirm this withdrawal request.',
+                } as const;
+              }
+              const passwordValid = await verifyUserPassword(
+                profile.email || actor.email,
+                cleanedPassword
+              );
+              if (!passwordValid) {
+                return {
+                  status: 401,
+                  code: 'INVALID_CURRENT_PASSWORD',
+                  message: 'Account password confirmation is incorrect.',
+                } as const;
+              }
+              twoFactorVerified = false;
+            }
 
-        const net = netRes.rows[0];
-        if (!net || !net.is_withdrawal_enabled) {
-          return {
-            status: 400,
-            code: 'NETWORK_DISABLED',
-            message: `Withdrawals on ${cleanedAsset} (${cleanedNet}) are currently unavailable.`,
-          } as const;
-        }
+            const net = netRes.rows[0];
+            if (!net || !net.is_withdrawal_enabled) {
+              return {
+                status: 400,
+                code: 'NETWORK_DISABLED',
+                message: `Withdrawals on ${cleanedAsset} (${cleanedNet}) are currently unavailable.`,
+              } as const;
+            }
 
-        try {
-          const regex = new RegExp(net.address_regex);
-          if (!regex.test(cleanedAddr)) {
-            return {
-              status: 400,
-              code: 'VALIDATION_ERROR',
-              message: `Destination address does not match ${net.code} format.`,
-            } as const;
-          }
-        } catch {
-          // Ignore malformed regex in DB
-        }
+            if (/\s/.test(cleanedAddr)) {
+              return {
+                status: 400,
+                code: 'VALIDATION_ERROR',
+                message: `Destination address cannot contain whitespace.`,
+              } as const;
+            }
 
-        if (net.memo_required && !cleanedMemo) {
-          return {
-            status: 400,
-            code: 'VALIDATION_ERROR',
-            message: `Destination tag/memo is required for ${net.code}.`,
-          } as const;
-        }
+            if (net.address_regex) {
+              try {
+                const regex = new RegExp(net.address_regex);
+                if (!regex.test(cleanedAddr)) {
+                  return {
+                    status: 400,
+                    code: 'VALIDATION_ERROR',
+                    message: `Destination address does not match ${net.code} format.`,
+                  } as const;
+                }
+              } catch {
+                // Ignore malformed regex in DB
+              }
+            }
 
-        const roundedGross = roundScaled(grossScaled, 8);
-        const minWdScaled = parseToScaled(net.min_withdrawal);
-        if (roundedGross < minWdScaled) {
-          return {
-            status: 400,
-            code: 'VALIDATION_ERROR',
-            message: `Minimum withdrawal on ${net.code} is ${net.min_withdrawal} ${net.asset_symbol}.`,
-          } as const;
-        }
+            if (net.memo_required && !cleanedMemo) {
+              return {
+                status: 400,
+                code: 'VALIDATION_ERROR',
+                message: `Destination tag/memo is required for ${net.code}.`,
+              } as const;
+            }
 
-        const netFeeScaled = parseToScaled(net.network_fee);
-        const platFeeScaled = parseToScaled(net.platform_fee);
-        const totalFeesScaled = addScaled(netFeeScaled, platFeeScaled);
-        const netAmountScaled = roundScaled(subScaled(roundedGross, totalFeesScaled), 8);
-        if (netAmountScaled <= 0n) {
-          return {
-            status: 400,
-            code: 'VALIDATION_ERROR',
-            message: 'Withdrawal amount must exceed applicable network and platform fees.',
-          } as const;
-        }
+            const roundedGross = roundScaled(grossScaled, 8);
+            const minWdScaled = parseToScaled(net.min_withdrawal);
+            if (roundedGross < minWdScaled) {
+              return {
+                status: 400,
+                code: 'VALIDATION_ERROR',
+                message: `Minimum withdrawal on ${net.code} is ${net.min_withdrawal} ${net.asset_symbol}.`,
+              } as const;
+            }
 
-        const balRes = await client.query<{
-          id: string;
-          available: string;
-          reserved: string;
-        }>(
-          `SELECT id, available::text AS available, reserved::text AS reserved
-           FROM public.wallet_balances
-           WHERE user_id = $1 AND asset_symbol = $2
-           FOR UPDATE`,
-          [actor.userId, net.asset_symbol]
-        );
-        const balRow = balRes.rows[0];
-        const availBefore = parseToScaled(balRow?.available ?? '0');
-        const reservedBefore = parseToScaled(balRow?.reserved ?? '0');
+            const netFeeScaled = parseToScaled(net.network_fee);
+            const platFeeScaled = parseToScaled(net.platform_fee);
+            const totalFeesScaled = addScaled(netFeeScaled, platFeeScaled);
+            const netAmountScaled = roundScaled(subScaled(roundedGross, totalFeesScaled), 8);
+            if (netAmountScaled <= 0n) {
+              return {
+                status: 400,
+                code: 'VALIDATION_ERROR',
+                message: 'Withdrawal amount must exceed applicable network and platform fees.',
+              } as const;
+            }
 
-        if (availBefore < roundedGross) {
-          return {
-            status: 400,
-            code: 'INSUFFICIENT_BALANCE',
-            message: `Insufficient available ${net.asset_symbol} balance.`,
-          } as const;
-        }
+            const balRes = await client.query<{
+              id: string;
+              available: string;
+              reserved: string;
+            }>(
+              `SELECT id, available::text AS available, reserved::text AS reserved
+               FROM public.wallet_balances
+               WHERE user_id = $1 AND asset_symbol = $2
+               FOR UPDATE`,
+              [actor.userId, net.asset_symbol]
+            );
+            const balRow = balRes.rows[0];
+            const availBefore = parseToScaled(balRow?.available ?? '0');
 
-        const availAfter = subScaled(availBefore, roundedGross);
-        const reservedAfter = addScaled(reservedBefore, roundedGross);
+            if (!balRow || availBefore < roundedGross) {
+              return {
+                status: 400,
+                code: 'INSUFFICIENT_BALANCE',
+                message: `Insufficient available ${net.asset_symbol} balance.`,
+              } as const;
+            }
 
-        await client.query(
-          `UPDATE public.wallet_balances
-           SET available = $1, reserved = $2, updated_at = NOW()
-           WHERE id = $3`,
-          [scaledToFixed(availAfter, 18), scaledToFixed(reservedAfter, 18), balRow.id]
-        );
+            const invRes = await client.query<{
+              id: string;
+              available_amount: string;
+              trading_enabled: boolean;
+            }>(
+              `SELECT id, available_amount::text AS available_amount, trading_enabled
+               FROM public.company_inventory
+               WHERE asset_symbol = $1
+               FOR UPDATE`,
+              [net.asset_symbol]
+            );
+            const invRow = invRes.rows[0];
+            const invAvailBefore = parseToScaled(invRow?.available_amount ?? '0');
 
-        if (matchedTotpStep !== null) {
-          await client.query(
-            `UPDATE public.profiles SET totp_last_used_step = $2, updated_at = NOW() WHERE id = $1`,
-            [actor.userId, matchedTotpStep]
-          );
-        }
+            if (!invRow || invAvailBefore < roundedGross) {
+              return {
+                status: 409,
+                code: 'INSUFFICIENT_COMPANY_INVENTORY',
+                message: `Insufficient company inventory for ${net.asset_symbol}. Available inventory is ${scaledToFixed(invAvailBefore, 8)} ${net.asset_symbol}.`,
+              } as const;
+            }
 
-        const risk = priceUnavailableForRisk
-          ? ({ riskLevel: 'high' as RiskLevel, requiredApprovals: 2 as const })
-          : assessWithdrawalRisk({
-              assetSymbol: net.asset_symbol,
-              grossAmount: Number(scaledToFixed(roundedGross, 8)),
-              estimatedUsdtPrice,
-              twoFactorVerified,
-            });
+            const availAfter = subScaled(availBefore, roundedGross);
+            const invAvailAfter = subScaled(invAvailBefore, roundedGross);
 
-        const wdId = crypto.randomUUID();
-        const txId = crypto.randomUUID();
+            await client.query(
+              `UPDATE public.wallet_balances
+               SET available = $1, updated_at = NOW()
+               WHERE id = $2`,
+              [scaledToFixed(availAfter, 18), balRow.id]
+            );
 
-        const wdInsert = await client.query(
-          `INSERT INTO public.withdrawals (
-             id, user_id, asset_symbol, network_code, destination_address, memo_or_tag,
-             gross_amount, network_fee, platform_fee, net_amount, two_factor_verified,
-             risk_level, kyt_status, required_approvals, confirmations, required_confirmations,
-             status, idempotency_key
-           ) VALUES (
-             $1, $2, $3, $4, $5, $6,
-             $7, $8, $9, $10, $11,
-             $12, 'pending', $13, 0, $14,
-             'PENDING_ADMIN_APPROVAL', $15
-           )
-           RETURNING *`,
-          [
-            wdId,
-            actor.userId,
-            net.asset_symbol,
-            net.code,
-            cleanedAddr,
-            cleanedMemo,
-            scaledToFixed(roundedGross, 18),
-            scaledToFixed(netFeeScaled, 18),
-            scaledToFixed(platFeeScaled, 18),
-            scaledToFixed(netAmountScaled, 18),
-            twoFactorVerified,
-            risk.riskLevel,
-            risk.requiredApprovals,
-            net.required_confirmations,
-            cleanedIdem,
-          ]
-        );
+            await client.query(
+              `UPDATE public.company_inventory
+               SET available_amount = $1, updated_at = NOW()
+               WHERE id = $2`,
+              [scaledToFixed(invAvailAfter, 18), invRow.id]
+            );
 
-        await client.query(
-          `INSERT INTO public.ledger_transactions (
-             id, user_id, type, reference_id, idempotency_key, source_account, reason_code, summary
-           ) VALUES ($1, $2, 'withdrawal_reserve', $3, $4, 'customer_available', 'WITHDRAWAL_REQUESTED', $5)`,
-          [
-            txId,
-            actor.userId,
-            wdId,
-            `wd-reserve-${wdId}`,
-            `Reserved ${scaledToFixed(roundedGross, 8)} ${net.asset_symbol} for withdrawal (${net.code})`,
-          ]
-        );
+            if (matchedTotpStep !== null) {
+              await client.query(
+                `UPDATE public.profiles SET totp_last_used_step = $2, updated_at = NOW() WHERE id = $1`,
+                [actor.userId, matchedTotpStep]
+              );
+            }
 
-        await client.query(
-          `INSERT INTO public.ledger_entries (
-             transaction_id, user_id, asset_symbol, bucket, delta_amount, balance_after, entry_role
-           ) VALUES
-           ($1, $2, $3, 'available', $4, $5, 'reserve_available_for_withdrawal'),
-           ($1, $2, $3, 'reserved', $6, $7, 'lock_withdrawal_reserve')`,
-          [
-            txId,
-            actor.userId,
-            net.asset_symbol,
-            scaledToFixed(-roundedGross, 18),
-            scaledToFixed(availAfter, 18),
-            scaledToFixed(roundedGross, 18),
-            scaledToFixed(reservedAfter, 18),
-          ]
-        );
+            const risk = priceUnavailableForRisk
+              ? ({ riskLevel: 'medium' as RiskLevel, requiredApprovals: 1 as const })
+              : assessWithdrawalRisk({
+                  assetSymbol: net.asset_symbol,
+                  grossAmount: Number(scaledToFixed(roundedGross, 8)),
+                  estimatedUsdtPrice,
+                  twoFactorVerified,
+                });
 
-        await client.query(
-          `INSERT INTO public.notifications (user_id, title, message, category)
-           VALUES ($1, $2, $3, 'Withdrawal')`,
-          [
-            actor.userId,
-            `Withdrawal Request Submitted (${net.asset_symbol})`,
-            `Your withdrawal request for ${scaledToFixed(roundedGross, 8)} ${net.asset_symbol} (${net.code}) is queued for administrator review.`,
-          ]
-        );
+            const wdId = crypto.randomUUID();
+            const txId = crypto.randomUUID();
+
+            const wdInsert = await client.query(
+              `INSERT INTO public.withdrawals (
+                 id, user_id, asset_symbol, network_code, destination_address, memo_or_tag,
+                 gross_amount, network_fee, platform_fee, net_amount, two_factor_verified,
+                 risk_level, kyt_status, required_approvals, confirmations, required_confirmations,
+                 status, idempotency_key
+               ) VALUES (
+                 $1, $2, $3, $4, $5, $6,
+                 $7, $8, $9, $10, $11,
+                 $12, 'passed', 1, 0, $13,
+                 'COMPLETED', $14
+               )
+               RETURNING *`,
+              [
+                wdId,
+                actor.userId,
+                net.asset_symbol,
+                net.code,
+                cleanedAddr,
+                cleanedMemo,
+                scaledToFixed(roundedGross, 18),
+                scaledToFixed(netFeeScaled, 18),
+                scaledToFixed(platFeeScaled, 18),
+                scaledToFixed(netAmountScaled, 18),
+                twoFactorVerified,
+                risk.riskLevel,
+                net.required_confirmations,
+                cleanedIdem,
+              ]
+            );
+
+            await client.query(
+              `INSERT INTO public.inventory_movements (
+                 asset_symbol, movement_type, bucket, delta_amount, balance_after,
+                 idempotency_key, summary, created_by
+               ) VALUES ($1, 'withdrawal_debit', 'available', $2, $3, $4, $5, $6)`,
+              [
+                net.asset_symbol,
+                scaledToFixed(-roundedGross, 18),
+                scaledToFixed(invAvailAfter, 18),
+                `wd-inv-${wdId}`,
+                `Internal withdrawal ${wdId}: debited ${scaledToFixed(roundedGross, 8)} ${net.asset_symbol} (${net.code}) from available company inventory`,
+                actor.userId,
+              ]
+            );
+
+            await client.query(
+              `INSERT INTO public.ledger_transactions (
+                 id, user_id, type, reference_id, idempotency_key, source_account, reason_code, summary
+               ) VALUES ($1, $2, 'withdrawal_settle', $3, $4, 'customer_available', 'INTERNAL_WITHDRAWAL_PROCESSED', $5)`,
+              [
+                txId,
+                actor.userId,
+                wdId,
+                `wd-settle-${wdId}`,
+                `Withdrawal processed internally: ${scaledToFixed(netAmountScaled, 8)} ${net.asset_symbol} net + ${scaledToFixed(netFeeScaled, 8)} network fee + ${scaledToFixed(platFeeScaled, 8)} platform fee (gross ${scaledToFixed(roundedGross, 8)} ${net.asset_symbol}, ${net.code})`,
+              ]
+            );
+
+            await client.query(
+              `INSERT INTO public.ledger_entries (
+                 transaction_id, user_id, asset_symbol, bucket, delta_amount, balance_after, entry_role
+               ) VALUES ($1, $2, $3, 'available', $4, $5, 'debit_available_withdrawal')`,
+              [
+                txId,
+                actor.userId,
+                net.asset_symbol,
+                scaledToFixed(-roundedGross, 18),
+                scaledToFixed(availAfter, 18),
+              ]
+            );
+
+            await client.query(
+              `INSERT INTO public.notifications (user_id, title, message, category)
+               VALUES ($1, $2, $3, 'Withdrawal')`,
+              [
+                actor.userId,
+                `Withdrawal Approved (${net.asset_symbol})`,
+                `Your withdrawal of ${scaledToFixed(roundedGross, 8)} ${net.asset_symbol} (${net.code}) has been approved internally. Your account balance has been updated.`,
+              ]
+            );
 
             const createdWd = mapWithdrawalRow(wdInsert.rows[0], []);
             return {

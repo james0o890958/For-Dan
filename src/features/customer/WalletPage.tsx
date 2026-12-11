@@ -20,7 +20,7 @@ import {
 import { useAppState } from '../../context/AppStateContext';
 import { previewWithdrawal } from '../../utils/exchangeEngine';
 import { filterAndSortWalletAssets } from '../../utils/walletWorkspace';
-import { formatQty, formatUsdt } from '../../utils/tradingMath';
+import { formatQty, formatUsdt, roundAmount } from '../../utils/tradingMath';
 
 export const WalletPage: React.FC<{
   mode?: 'wallets' | 'deposit' | 'withdraw';
@@ -850,7 +850,7 @@ export const WalletPage: React.FC<{
                 <div>
                   <h2 className="text-base font-semibold">Cryptocurrency Withdrawal Request</h2>
                   <p className="text-xs text-[#686D76] dark:text-[#7E828A] mt-0.5">
-                    Requests reserve funds immediately and enter compliance &amp; operations review for manual external settlement.
+                    Valid withdrawals are verified against your security controls, available balance, and platform liquidity and processed automatically.
                   </p>
                 </div>
                 <span className="text-xs font-mono-num text-[#686D76] dark:text-[#7E828A]">
@@ -1046,7 +1046,7 @@ export const WalletPage: React.FC<{
                         className="w-full h-11 px-3.5 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-sm focus:outline-none focus:border-[#004AE2]"
                       />
                       <p className="mt-1 text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                        Authenticator 2FA is optional. Password-confirmed withdrawals require Dual-Control (2 Admin Approvals).{' '}
+                        Authenticator 2FA is optional. You can confirm withdrawals with your account password.{' '}
                         <Link to="/settings" className="text-[#004AE2] dark:text-[#60A5FA] hover:underline">
                           Optional 2FA setup &rarr;
                         </Link>
@@ -1067,7 +1067,7 @@ export const WalletPage: React.FC<{
                     </dd>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <dt className="text-[#686D76] dark:text-[#7E828A]">Estimated Net Payout</dt>
+                    <dt className="text-[#686D76] dark:text-[#7E828A]">Net Amount</dt>
                     <dd className="font-mono-num font-semibold text-[#10C478]">
                       {wdQuotePreview.valid
                         ? `${formatQty(wdQuotePreview.netReceived)} ${wdAsset}`
@@ -1083,28 +1083,21 @@ export const WalletPage: React.FC<{
                           : '—'}
                     </dd>
                   </div>
-                  {wdQuotePreview.valid && (
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-[#686D76] dark:text-[#7E828A]">Compliance Review Policy</dt>
-                      <dd className="font-semibold">
-                        {wdQuotePreview.requiredApprovals === 2
-                          ? 'Dual-Control (2 Admin Approvals)'
-                          : 'Standard (1 Admin Approval)'}
-                      </dd>
-                    </div>
-                  )}
                 </dl>
 
-                {wdFeedback && (
-                  <p
-                    role="status"
-                    className={`text-xs font-medium ${
-                      wdFeedback.ok ? 'text-[#10C478]' : 'text-[#F0525E]'
-                    }`}
-                  >
-                    {wdFeedback.text}
-                  </p>
-                )}
+                {wdFeedback &&
+                  (wdFeedback.ok ? (
+                    <div
+                      role="status"
+                      className="rounded-xl border border-[#10C478]/40 bg-[#10C478]/10 p-4 text-xs font-medium text-[#111214] dark:text-[#F4F5F7] whitespace-pre-line leading-relaxed"
+                    >
+                      {wdFeedback.text}
+                    </div>
+                  ) : (
+                    <p role="status" className="text-xs font-medium text-[#F0525E]">
+                      {wdFeedback.text}
+                    </p>
+                  ))}
 
                 <button
                   type="submit"
@@ -1116,7 +1109,7 @@ export const WalletPage: React.FC<{
                   }
                   className="w-full sm:w-auto px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
                 >
-                  {wdSubmitting ? 'Submitting Request...' : 'Submit Withdrawal Request'}
+                  {wdSubmitting ? 'Processing Withdrawal...' : 'Submit Withdrawal'}
                 </button>
               </form>
             </section>
@@ -1136,8 +1129,8 @@ export const WalletPage: React.FC<{
                         <th className="py-2 pr-3 font-medium">Asset / Network</th>
                         <th className="py-2 pr-3 font-medium">Destination</th>
                         <th className="py-2 pr-3 font-medium text-right">Gross</th>
-                        <th className="py-2 pr-3 font-medium text-right">Net Payout</th>
-                        <th className="py-2 pr-3 font-medium">Approvals</th>
+                        <th className="py-2 pr-3 font-medium text-right">Fees</th>
+                        <th className="py-2 pr-3 font-medium text-right">Net Amount</th>
                         <th className="py-2 pr-3 font-medium">Status</th>
                         <th className="py-2 pr-3 font-medium">Details</th>
                         <th className="py-2 font-medium text-right">Action</th>
@@ -1149,6 +1142,7 @@ export const WalletPage: React.FC<{
                           w.status === 'REQUESTED' ||
                           w.status === 'RISK_REVIEW' ||
                           w.status === 'PENDING_ADMIN_APPROVAL';
+                        const totalFees = roundAmount(w.networkFee + w.platformFee, 8);
                         return (
                           <tr key={w.id}>
                             <td className="py-2.5 pr-3 font-medium whitespace-nowrap">
@@ -1160,22 +1154,23 @@ export const WalletPage: React.FC<{
                             <td className="py-2.5 pr-3 text-right font-mono-num">
                               {formatQty(w.grossAmount)}
                             </td>
+                            <td className="py-2.5 pr-3 text-right font-mono-num text-[#686D76] dark:text-[#9CA0A8]">
+                              {formatQty(totalFees)}
+                            </td>
                             <td className="py-2.5 pr-3 text-right font-mono-num font-semibold">
                               {formatQty(w.netAmount)}
-                            </td>
-                            <td className="py-2.5 pr-3 font-mono-num">
-                              {w.approvals.filter((a) => a.decision === 'approved').length}/
-                              {w.requiredApprovals}
                             </td>
                             <td className="py-2.5 pr-3">
                               <WithdrawalStatusLabel status={w.status} />
                             </td>
-                            <td className="py-2.5 pr-3 text-[#686D76] dark:text-[#9CA0A8] max-w-[180px] truncate">
+                            <td className="py-2.5 pr-3 text-[#686D76] dark:text-[#9CA0A8] max-w-[200px] truncate">
                               {w.rejectionReason ||
                                 w.failureReason ||
-                                (w.status === 'APPROVED'
-                                  ? 'Approved — awaiting manual external settlement'
-                                  : w.txHash || 'In review queue')}
+                                (w.status === 'COMPLETED'
+                                  ? w.txHash || 'Processed internally'
+                                  : w.status === 'APPROVED'
+                                    ? 'Approved (legacy)'
+                                    : w.txHash || 'Pending')}
                             </td>
                             <td className="py-2.5 text-right whitespace-nowrap">
                               {canCancel && (

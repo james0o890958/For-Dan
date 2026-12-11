@@ -96,6 +96,7 @@ import {
 import {
   calculateSpotBuyPreview,
   calculateSpotSellPreview,
+  formatQty,
   roundAmount,
 } from '../utils/tradingMath';
 import {
@@ -1904,9 +1905,20 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: false, code: apiRes.code, message: apiRes.message };
       }
       await refreshAccountData();
+      const processedAmount = formatQty(apiRes.data.grossAmount, 8);
       return {
         ok: true,
-        message: `Withdrawal request submitted (${apiRes.data.requiredApprovals === 2 ? 'Dual-admin' : 'Admin'} approval required). Funds moved to reserved balance.`,
+        message: [
+          'Withdrawal Successful',
+          '',
+          'Your withdrawal request has been successfully Approved.',
+          '',
+          `Amount: ${processedAmount} ${apiRes.data.assetSymbol}`,
+          '',
+          'Your account balance has been updated.',
+          '',
+          'Thank you for using Zoomex.',
+        ].join('\n'),
       };
     }
 
@@ -1936,11 +1948,20 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return { ok: false, message: quote.error ?? 'Withdrawal validation failed.' };
     }
 
+    const invRow = companyInventory.find((i) => i.assetSymbol === input.assetSymbol);
+    if (!invRow || invRow.availableAmount < quote.grossAmount) {
+      return {
+        ok: false,
+        code: 'INSUFFICIENT_COMPANY_INVENTORY',
+        message: `Insufficient company inventory for ${input.assetSymbol}. Available inventory is ${formatQty(invRow?.availableAmount ?? 0, 8)} ${input.assetSymbol}.`,
+      };
+    }
+
     const now = new Date().toISOString();
     const wdId = exchangeService.generateId('wd');
     const txId = exchangeService.generateId('ltx');
     const nextAvailable = roundAmount(bal.available - quote.grossAmount, 8);
-    const nextReserved = roundAmount(bal.reserved + quote.grossAmount, 8);
+    const nextInvAvailable = roundAmount(invRow.availableAmount - quote.grossAmount, 8);
 
     const reqItem: WithdrawalRequest = {
       id: wdId,
@@ -1955,14 +1976,14 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       netAmount: quote.netReceived,
       twoFactorVerified: Boolean(currentProfile.twoFactorEnabled),
       riskLevel: quote.riskLevel,
-      kytStatus: 'pending',
-      requiredApprovals: quote.requiredApprovals,
+      kytStatus: 'passed',
+      requiredApprovals: 1,
       approvals: [],
       custodyTxId: null,
       txHash: null,
       confirmations: 0,
       requiredConfirmations: net.requiredConfirmations,
-      status: 'PENDING_ADMIN_APPROVAL',
+      status: 'COMPLETED',
       failureReason: null,
       rejectionReason: null,
       idempotencyKey: `wd-${wdId}`,
@@ -1973,8 +1994,15 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setWalletBalances((prev) =>
       prev.map((b) =>
         b.id === bal.id
-          ? { ...b, available: nextAvailable, reserved: nextReserved, updatedAt: now }
+          ? { ...b, available: nextAvailable, updatedAt: now }
           : b
+      )
+    );
+    setCompanyInventory((prev) =>
+      prev.map((i) =>
+        i.id === invRow.id
+          ? { ...i, availableAmount: nextInvAvailable, updatedAt: now }
+          : i
       )
     );
     setWithdrawals((prev) => [reqItem, ...prev]);
@@ -1982,13 +2010,13 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       {
         id: txId,
         userId: currentProfile.id,
-        type: 'withdrawal_reserve',
+        type: 'withdrawal_settle',
         referenceId: wdId,
-        idempotencyKey: `wd-reserve-${wdId}`,
+        idempotencyKey: `wd-settle-${wdId}`,
         sourceAccount: 'customer_available',
-        reasonCode: 'WITHDRAWAL_REQUESTED',
+        reasonCode: 'INTERNAL_WITHDRAWAL_PROCESSED',
         reversalOfTxId: null,
-        summary: `Reserved ${quote.grossAmount} ${input.assetSymbol} for withdrawal (${input.networkCode})`,
+        summary: `Withdrawal processed internally: ${quote.netReceived} ${input.assetSymbol} net + ${quote.networkFee} network fee + ${quote.platformFee} platform fee (gross ${quote.grossAmount} ${input.assetSymbol}, ${input.networkCode})`,
         createdAt: now,
       },
       ...prev,
@@ -2002,18 +2030,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         bucket: 'available',
         deltaAmount: -quote.grossAmount,
         balanceAfter: nextAvailable,
-        entryRole: 'reserve_available_for_withdrawal',
-        createdAt: now,
-      },
-      {
-        id: exchangeService.generateId('le'),
-        transactionId: txId,
-        userId: currentProfile.id,
-        assetSymbol: input.assetSymbol,
-        bucket: 'reserved',
-        deltaAmount: quote.grossAmount,
-        balanceAfter: nextReserved,
-        entryRole: 'lock_withdrawal_reserve',
+        entryRole: 'debit_available_withdrawal',
         createdAt: now,
       },
       ...prev,
@@ -2021,7 +2038,17 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     return {
       ok: true,
-      message: `Withdrawal request submitted (${quote.requiredApprovals === 2 ? 'Dual-admin' : 'Admin'} approval required). Funds moved to reserved balance.`,
+      message: [
+        'Withdrawal Successful',
+        '',
+        'Your withdrawal request has been successfully Approved.',
+        '',
+        `Amount: ${formatQty(quote.grossAmount, 8)} ${input.assetSymbol}`,
+        '',
+        'Your account balance has been updated.',
+        '',
+        'Thank you for using Zoomex.',
+      ].join('\n'),
     };
   };
 

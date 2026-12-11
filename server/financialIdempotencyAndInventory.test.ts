@@ -575,7 +575,19 @@ function createTransactionalMockDb() {
             return { rows: m ? [m] : [], rowCount: m ? 1 : 0 };
           }
           if (s.startsWith('INSERT INTO public.inventory_movements') || s.startsWith('INSERT INTO public.company_inventory_movements')) {
-            const rec = { sql: s, params, idempotency_key: params.find((p) => typeof p === 'string' && (p.startsWith('adj-inv-') || p.startsWith('inv-') || p.startsWith('mpo-inv-'))) ?? null };
+            const rec = {
+              sql: s,
+              params,
+              idempotency_key:
+                params.find(
+                  (p) =>
+                    typeof p === 'string' &&
+                    (p.startsWith('adj-inv-') ||
+                      p.startsWith('inv-') ||
+                      p.startsWith('mpo-inv-') ||
+                      p.startsWith('wd-inv-'))
+                ) ?? null,
+            };
             state.inventoryMovements.push(rec);
             return { rows: [{ id: crypto.randomUUID() }], rowCount: 1 };
           }
@@ -691,14 +703,14 @@ function createTransactionalMockDb() {
               net_amount: params[9],
               two_factor_verified: Boolean(params[10]),
               risk_level: params[11],
-              kyt_status: 'pending',
-              required_approvals: params[12],
+              kyt_status: 'passed',
+              required_approvals: 1,
               confirmations: 0,
-              required_confirmations: params[13],
-              status: 'PENDING_ADMIN_APPROVAL',
+              required_confirmations: params[12],
+              status: 'COMPLETED',
               failure_reason: null,
               rejection_reason: null,
-              idempotency_key: params[14],
+              idempotency_key: params[13],
               created_at: new Date().toISOString(),
               updated_at: new Date().toISOString(),
             };
@@ -1357,7 +1369,7 @@ test('Deposits, Withdrawals, Spot Buy/Sell, Convert, Treasury Funding, and Manua
       20500
     );
 
-    // 3. Concurrent Withdrawal submit, review & cancel retries
+    // 3. Concurrent automatic withdrawal submit idempotency & inventory debit
     actor = { ...actor, userId: db.customerId, role: 'customer', fullName: 'Alice Trader' };
     const wdPayload = {
       assetSymbol: 'USDT',
@@ -1380,13 +1392,18 @@ test('Deposits, Withdrawals, Spot Buy/Sell, Convert, Treasury Funding, and Manua
     ]);
     assert.deepEqual([wd1.status, wd2.status].sort((a, b) => a - b), [200, 201]);
     assert.equal(db.getState().withdrawals.length, 1);
+    assert.equal(String(db.getState().withdrawals[0].status), 'COMPLETED');
     assert.equal(
       Number(db.getState().walletBalances.find((b) => b.asset_symbol === 'USDT')?.available),
       20000
     );
     assert.equal(
       Number(db.getState().walletBalances.find((b) => b.asset_symbol === 'USDT')?.reserved),
-      500
+      0
+    );
+    assert.equal(
+      Number(db.getState().companyInventory.find((i) => i.asset_symbol === 'USDT')?.available_amount),
+      49500
     );
     const withdrawalId = String(db.getState().withdrawals[0].id);
 
@@ -1397,25 +1414,14 @@ test('Deposits, Withdrawals, Spot Buy/Sell, Convert, Treasury Funding, and Manua
     });
     assert.equal(wdConflict.status, 409);
 
-    const [can1, can2] = await Promise.all([
-      fetch(`${baseUrl}/api/withdrawals/${withdrawalId}/cancel`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'wd-can-dup-1' },
-      }),
-      fetch(`${baseUrl}/api/withdrawals/${withdrawalId}/cancel`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'wd-can-dup-1' },
-      }),
-    ]);
-    assert.equal(can1.status, 200);
-    assert.equal(can2.status, 200);
+    const cancelCompleted = await fetch(`${baseUrl}/api/withdrawals/${withdrawalId}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'wd-can-dup-1' },
+    });
+    assert.equal(cancelCompleted.status, 409);
     assert.equal(
       Number(db.getState().walletBalances.find((b) => b.asset_symbol === 'USDT')?.available),
-      20500
-    );
-    assert.equal(
-      Number(db.getState().walletBalances.find((b) => b.asset_symbol === 'USDT')?.reserved),
-      0
+      20000
     );
 
     // 4. Spot Buy, Spot Sell, and Convert concurrent duplicate execution + payload mismatch

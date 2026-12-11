@@ -5,6 +5,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express, { type RequestHandler } from 'express';
 import { createPurchaseOrdersRouter } from './routes/purchaseOrders';
+import { createWithdrawalsRouter } from './routes/withdrawals';
 import {
   createDisposablePool,
   resetDisposableDatabase,
@@ -102,6 +103,15 @@ test(
     const app = express();
     app.use(express.json());
     app.use('/api', createPurchaseOrdersRouter({ authMiddleware: pgAuthMiddleware, pool, preferDbPrice: true }));
+    app.use(
+      '/api',
+      createWithdrawalsRouter({
+        authMiddleware: pgAuthMiddleware,
+        pool,
+        preferDbPrice: true,
+        verifyPasswordFn: async (_email, pwd) => pwd === 'PgTestPass123!',
+      })
+    );
     app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       console.error('Unhandled test router error:', err);
       res.status(500).json({ ok: false, code: 'INTERNAL_ERROR', message: (err as Error).message });
@@ -603,6 +613,58 @@ test(
           eventsRes.rows.map((r) => r.to_status),
           ['PENDING_PAYMENT', 'PAYMENT_SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'COMPLETED']
         );
+      });
+
+      await t.test('Automatic withdrawal processes immediately to COMPLETED and debits inventory in PostgreSQL', async () => {
+        await pool.query(
+          `INSERT INTO public.company_inventory (asset_symbol, available_amount, reserved_amount, committed_amount, min_threshold, trading_enabled)
+           VALUES ('USDT', 1000, 0, 0, 10, TRUE)
+           ON CONFLICT (asset_symbol) DO UPDATE SET available_amount = 1000, trading_enabled = TRUE`
+        );
+        const balBeforeRes = await pool.query<{ available: string }>(
+          `SELECT available::text FROM public.wallet_balances WHERE user_id = $1 AND asset_symbol = 'USDT'`,
+          [TEST_FIXTURE_IDS.customerApproved]
+        );
+        const balBefore = Number(balBeforeRes.rows[0]?.available ?? 0);
+
+        const wdRes = await api<{ id: string; status: string; txHash: string | null; netAmount: number }>(
+          'POST',
+          '/withdrawals',
+          {
+            userId: TEST_FIXTURE_IDS.customerApproved,
+            idempotencyKey: 'pg-auto-wd-1',
+            body: {
+              assetSymbol: 'USDT',
+              networkCode: 'TRC-20',
+              destinationAddress: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
+              grossAmount: 100,
+              currentPassword: 'PgTestPass123!',
+            },
+          }
+        );
+        assert.equal(wdRes.status, 201);
+        assert.equal(wdRes.body.data?.status, 'COMPLETED');
+        assert.equal(wdRes.body.data?.txHash, null);
+
+        const balAfterRes = await pool.query<{ available: string; reserved: string }>(
+          `SELECT available::text, reserved::text FROM public.wallet_balances WHERE user_id = $1 AND asset_symbol = 'USDT'`,
+          [TEST_FIXTURE_IDS.customerApproved]
+        );
+        assert.equal(Number(balAfterRes.rows[0].available), balBefore - 100);
+        assert.equal(Number(balAfterRes.rows[0].reserved), 0);
+
+        const invAfterRes = await pool.query<{ available_amount: string }>(
+          `SELECT available_amount::text FROM public.company_inventory WHERE asset_symbol = 'USDT'`
+        );
+        assert.equal(Number(invAfterRes.rows[0].available_amount), 900);
+
+        const movRes = await pool.query<{ movement_type: string; delta_amount: string }>(
+          `SELECT movement_type, delta_amount::text FROM public.inventory_movements WHERE idempotency_key = $1`,
+          [`wd-inv-${wdRes.body.data!.id}`]
+        );
+        assert.equal(movRes.rows.length, 1);
+        assert.equal(movRes.rows[0].movement_type, 'withdrawal_debit');
+        assert.equal(Number(movRes.rows[0].delta_amount), -100);
       });
     } finally {
       await new Promise<void>((resolve, reject) =>

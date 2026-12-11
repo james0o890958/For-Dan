@@ -239,8 +239,8 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
           name: 'Treasury & Custody Settlement',
           category: 'custody',
           status: 'connected',
-          requiredPhase: 'Manual Admin Custody',
-          details: 'Deposit addresses are assigned by administrators; approved withdrawals await manual external settlement.',
+          requiredPhase: 'Internal Ledger Settlement',
+          details: 'Deposit addresses are assigned by administrators; valid withdrawals are processed internally against available company inventory.',
           lastCheckedAt: new Date().toISOString(),
         },
         {

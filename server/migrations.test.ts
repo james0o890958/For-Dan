@@ -282,6 +282,7 @@ test('Phase 1 (006): passes structural SQL validation, ordering after 005, and s
     '012_password_resets.sql',
     '013_phase1_financial_controls.sql',
     '014_payment_idempotency_controls.sql',
+    '015_automatic_withdrawals.sql',
   ]);
 
   for (const fn of [
@@ -759,4 +760,16 @@ test('Migration 014 (payment idempotency controls): enforces unique (scope, idem
   assert.match(m014, /REVOKE ALL ON TABLE public\.payment_idempotency_records FROM PUBLIC, anon, authenticated;/i);
   assert.match(m014, /ALTER TABLE public\.deposits\s+ADD COLUMN IF NOT EXISTS idempotency_key TEXT;/i);
   assert.match(m014, /CREATE UNIQUE INDEX IF NOT EXISTS uq_deposits_idempotency_key/i);
+});
+
+test('Migration 015 (automatic withdrawals): adds withdrawal_debit to inventory_movements CHECK constraint safely', async () => {
+  const m015 = await readMigration('015_automatic_withdrawals.sql');
+  assert.ok(m015.trim().length > 0, '015_automatic_withdrawals.sql must not be empty');
+  checkBalancedDelimiters(m015);
+
+  assert.match(m015, /'withdrawal_debit'/);
+  assert.match(m015, /'funding_credit'/);
+  assert.match(m015, /'trade_debit'/);
+  assert.match(m015, /ADD CONSTRAINT inventory_movements_movement_type_check/i);
+  assert.doesNotMatch(m015, /\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i);
 });

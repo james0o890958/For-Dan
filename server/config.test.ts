@@ -226,5 +226,6 @@ test('listSqlMigrationFiles discovers all ordered versioned SQL migrations', asy
     '012_password_resets.sql',
     '013_phase1_financial_controls.sql',
     '014_payment_idempotency_controls.sql',
+    '015_automatic_withdrawals.sql',
   ]);
 });

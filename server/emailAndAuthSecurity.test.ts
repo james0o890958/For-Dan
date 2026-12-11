@@ -1038,6 +1038,18 @@ test('Optional RFC 6238 TOTP setup/verify/disable and withdrawal authorization r
       reservedBalance = String(params[1]);
       return makeQueryResult([]);
     }
+    if (sql.startsWith('UPDATE public.wallet_balances SET available = $1, updated_at = NOW()')) {
+      availBalance = String(params[0]);
+      return makeQueryResult([]);
+    }
+    if (sql.includes('FROM public.company_inventory WHERE asset_symbol = $1')) {
+      return makeQueryResult([
+        { id: 'inv-usdt-1', available_amount: '50000', trading_enabled: true },
+      ]);
+    }
+    if (sql.startsWith('UPDATE public.company_inventory SET available_amount = $1')) {
+      return makeQueryResult([]);
+    }
     if (sql.startsWith('INSERT INTO public.withdrawals')) {
       const row = {
         id: params[0],
@@ -1052,14 +1064,14 @@ test('Optional RFC 6238 TOTP setup/verify/disable and withdrawal authorization r
         net_amount: params[9],
         two_factor_verified: params[10],
         risk_level: params[11],
-        kyt_status: 'pending',
-        required_approvals: params[12],
+        kyt_status: 'passed',
+        required_approvals: 1,
         confirmations: 0,
-        required_confirmations: params[13],
-        status: 'PENDING_ADMIN_APPROVAL',
+        required_confirmations: params[12],
+        status: 'COMPLETED',
         failure_reason: null,
         rejection_reason: null,
-        idempotency_key: params[14],
+        idempotency_key: params[13],
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
@@ -1069,6 +1081,7 @@ test('Optional RFC 6238 TOTP setup/verify/disable and withdrawal authorization r
     if (
       sql.startsWith('INSERT INTO public.ledger_transactions') ||
       sql.startsWith('INSERT INTO public.ledger_entries') ||
+      sql.startsWith('INSERT INTO public.inventory_movements') ||
       sql.startsWith('INSERT INTO public.notifications')
     ) {
       return makeQueryResult([]);
@@ -1181,11 +1194,12 @@ test('Optional RFC 6238 TOTP setup/verify/disable and withdrawal authorization r
     });
     assert.equal(optionalPassWd.status, 201);
     const optionalBody = (await optionalPassWd.json()) as {
-      data: { twoFactorVerified: boolean; riskLevel: string; requiredApprovals: number };
+      data: { twoFactorVerified: boolean; riskLevel: string; requiredApprovals: number; status: string };
     };
     assert.equal(optionalBody.data.twoFactorVerified, false);
     assert.equal(optionalBody.data.riskLevel, 'high');
-    assert.equal(optionalBody.data.requiredApprovals, 2);
+    assert.equal(optionalBody.data.requiredApprovals, 1);
+    assert.equal(optionalBody.data.status, 'COMPLETED');
 
     // 3) Setup TOTP -> pending encrypted secret stored, totp_enabled remains FALSE until verified
     const setupRes = await fetch(`${baseUrl}/api/account/2fa/setup`, {
@@ -1497,7 +1511,18 @@ test('Resend email outages do not reverse committed login, KYC review, or deposi
     if (sql.startsWith('SELECT * FROM public.withdrawals WHERE idempotency_key = $1')) {
       return makeQueryResult([]);
     }
-    if (sql.startsWith('UPDATE public.wallet_balances SET available = $1, reserved = $2')) {
+    if (
+      sql.startsWith('UPDATE public.wallet_balances SET available = $1, reserved = $2') ||
+      sql.startsWith('UPDATE public.wallet_balances SET available = $1, updated_at = NOW()')
+    ) {
+      return makeQueryResult([]);
+    }
+    if (sql.includes('FROM public.company_inventory WHERE asset_symbol = $1')) {
+      return makeQueryResult([
+        { id: 'inv-usdt-nb', available_amount: '50000', trading_enabled: true },
+      ]);
+    }
+    if (sql.startsWith('UPDATE public.company_inventory SET available_amount = $1')) {
       return makeQueryResult([]);
     }
     if (sql.startsWith('INSERT INTO public.withdrawals')) {
@@ -1516,11 +1541,11 @@ test('Resend email outages do not reverse committed login, KYC review, or deposi
           net_amount: '48.5',
           two_factor_verified: false,
           risk_level: 'high',
-          kyt_status: 'pending',
-          required_approvals: 2,
+          kyt_status: 'passed',
+          required_approvals: 1,
           confirmations: 0,
           required_confirmations: 20,
-          status: 'PENDING_ADMIN_APPROVAL',
+          status: 'COMPLETED',
           failure_reason: null,
           rejection_reason: null,
           idempotency_key: 'wd-nonblocking-1',
@@ -1533,7 +1558,8 @@ test('Resend email outages do not reverse committed login, KYC review, or deposi
       sql.startsWith('INSERT INTO public.admin_audit_logs') ||
       sql.startsWith('INSERT INTO public.notifications') ||
       sql.startsWith('INSERT INTO public.ledger_transactions') ||
-      sql.startsWith('INSERT INTO public.ledger_entries')
+      sql.startsWith('INSERT INTO public.ledger_entries') ||
+      sql.startsWith('INSERT INTO public.inventory_movements')
     ) {
       return makeQueryResult([]);
     }

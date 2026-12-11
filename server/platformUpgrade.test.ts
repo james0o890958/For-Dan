@@ -775,6 +775,7 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
     totpLastUsedStep: null as number | null,
     walletAvailable: '1000',
     walletReserved: '0',
+    invAvailable: '5000',
     withdrawals: new Map<string, Record<string, unknown>>(),
     idempotencyRecords: [] as Array<{
       scope: string;
@@ -865,6 +866,20 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
         state.walletReserved = String(params[1] ?? '0');
         return { rows: [], rowCount: 1 };
       }
+      if (s.startsWith('UPDATE public.wallet_balances SET available = $1, updated_at = NOW()')) {
+        state.walletAvailable = String(params[0] ?? '0');
+        return { rows: [], rowCount: 1 };
+      }
+      if (s.includes('FROM public.company_inventory WHERE asset_symbol = $1')) {
+        return {
+          rows: [{ id: 'inv-usdt', available_amount: state.invAvailable, trading_enabled: true }],
+          rowCount: 1,
+        };
+      }
+      if (s.startsWith('UPDATE public.company_inventory SET available_amount = $1')) {
+        state.invAvailable = String(params[0] ?? '0');
+        return { rows: [], rowCount: 1 };
+      }
       if (s.startsWith('INSERT INTO public.withdrawals')) {
         const row = {
           id: params[0],
@@ -879,16 +894,16 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
           net_amount: params[9],
           two_factor_verified: Boolean(params[10]),
           risk_level: params[11],
-          kyt_status: 'pending',
-          required_approvals: params[12],
+          kyt_status: 'passed',
+          required_approvals: 1,
           custody_tx_id: null,
           tx_hash: null,
           confirmations: 0,
-          required_confirmations: params[13],
-          status: 'PENDING_ADMIN_APPROVAL',
+          required_confirmations: params[12],
+          status: 'COMPLETED',
           failure_reason: null,
           rejection_reason: null,
-          idempotency_key: params[14],
+          idempotency_key: params[13],
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         };
@@ -913,6 +928,7 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
       }
       if (
         s.startsWith('SELECT wa.withdrawal_id') ||
+        s.startsWith('INSERT INTO public.inventory_movements') ||
         s.startsWith('INSERT INTO public.ledger_transactions') ||
         s.startsWith('INSERT INTO public.ledger_entries') ||
         s.startsWith('INSERT INTO public.notifications')
@@ -979,7 +995,7 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
     });
     assert.equal(blockedRes.status, 403);
 
-    // 2. Approved KYC + genuine TOTP enabled succeeds -> PENDING_ADMIN_APPROVAL with null txHash
+    // 2. Approved KYC + genuine TOTP enabled succeeds -> COMPLETED immediately, debits available & inventory without reserving
     state.kycStatus = 'approved';
     state.totpEnabled = true;
     state.totpSecretEncrypted = encryptedSecret;
@@ -1002,21 +1018,20 @@ test('Withdrawals router enforces KYC + genuine TOTP / optional password verific
       ok: boolean;
       data: { id: string; status: string; txHash: string | null; netAmount: number };
     };
-    assert.equal(created.data.status, 'PENDING_ADMIN_APPROVAL');
+    assert.equal(created.data.status, 'COMPLETED');
     assert.equal(created.data.txHash, null);
     assert.equal(created.data.netAmount, 98.5);
     assert.equal(Number(state.walletAvailable), 900);
-    assert.equal(Number(state.walletReserved), 100);
+    assert.equal(Number(state.walletReserved), 0);
+    assert.equal(Number(state.invAvailable), 4900);
 
-    // 3. Customer cancellation releases reserve back to available
+    // 3. Completed withdrawal cannot be cancelled
     const cancelRes = await fetch(`${baseUrl}/api/withdrawals/${created.data.id}/cancel`, {
       method: 'POST',
       headers: { 'Idempotency-Key': 'wd-cancel-1' },
     });
-    assert.equal(cancelRes.status, 200);
-    const cancelled = (await cancelRes.json()) as { ok: boolean; data: { status: string } };
-    assert.equal(cancelled.data.status, 'CANCELLED');
-    assert.equal(Number(state.walletAvailable), 1000);
+    assert.equal(cancelRes.status, 409);
+    assert.equal(Number(state.walletAvailable), 900);
     assert.equal(Number(state.walletReserved), 0);
   });
 });
