@@ -1,27 +1,42 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AdminLayout } from '../../components/layout/AdminLayout';
 import { DepositStatusLabel, EmptyState } from '../../components/ui/CommonPrimitives';
 import { useAppState } from '../../context/AppStateContext';
 import { canApproveDeposit } from '../../utils/exchangeEngine';
 import { formatQty } from '../../utils/tradingMath';
 
-export const AdminDepositsPage: React.FC = () => {
-  const {
-    deposits,
-    networks,
-    ledgerTransactions,
-    profiles,
-    depositAddresses,
-    receivingAddresses,
-    manualPurchaseOrders,
-    confirmDepositFinality,
-    reviewDeposit,
-    updateNetworkConfig,
-    assignDepositAddress,
-    saveReceivingAddress,
-    toggleReceivingAddressStatus,
-  } = useAppState();
+export type AdminDepositsWorkspaceProps = Pick<
+  ReturnType<typeof useAppState>,
+  | 'deposits'
+  | 'networks'
+  | 'ledgerTransactions'
+  | 'profiles'
+  | 'depositAddresses'
+  | 'receivingAddresses'
+  | 'manualPurchaseOrders'
+  | 'confirmDepositFinality'
+  | 'reviewDeposit'
+  | 'updateNetworkConfig'
+  | 'assignDepositAddress'
+  | 'saveReceivingAddress'
+  | 'toggleReceivingAddressStatus'
+>;
 
+export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
+  deposits,
+  networks,
+  ledgerTransactions,
+  profiles,
+  depositAddresses,
+  receivingAddresses,
+  manualPurchaseOrders,
+  confirmDepositFinality,
+  reviewDeposit,
+  updateNetworkConfig,
+  assignDepositAddress,
+  saveReceivingAddress,
+  toggleReceivingAddressStatus,
+}) => {
   const [tab, setTab] = useState<'queue' | 'networks' | 'addresses'>('queue');
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyDepositId, setBusyDepositId] = useState<string | null>(null);
@@ -30,7 +45,14 @@ export const AdminDepositsPage: React.FC = () => {
   const [addrCustomerUserId, setAddrCustomerUserId] = useState(profiles[0]?.id ?? '');
   const [addrAsset, setAddrAsset] = useState('USDT');
   const addrNetworks = useMemo(() => networks.filter((n) => n.assetSymbol === addrAsset), [networks, addrAsset]);
-  const [addrNetworkCode, setAddrNetworkCode] = useState(addrNetworks[0]?.code ?? 'TRC-20');
+  const [addrNetworkCode, setAddrNetworkCode] = useState(addrNetworks[0]?.code ?? '');
+
+  useEffect(() => {
+    const fallbackCode = addrNetworks[0]?.code ?? '';
+    if (!addrNetworks.some((n) => n.code === addrNetworkCode) && addrNetworkCode !== fallbackCode) {
+      setAddrNetworkCode(fallbackCode);
+    }
+  }, [addrNetworks, addrNetworkCode]);
   const [addrValue, setAddrValue] = useState('');
   const [addrMemo, setAddrMemo] = useState('');
 
@@ -92,10 +114,20 @@ export const AdminDepositsPage: React.FC = () => {
 
   const handleAssignAddress = async (e: React.FormEvent) => {
     e.preventDefault();
+    const matchedNetwork = networks.find(
+      (n) => n.assetSymbol === addrAsset && n.code === addrNetworkCode
+    );
+    if (!matchedNetwork) {
+      setFeedback({
+        ok: false,
+        text: `Selected network (${addrNetworkCode || 'none'}) is not configured for ${addrAsset}.`,
+      });
+      return;
+    }
     const res = await assignDepositAddress({
       userId: addrCustomerUserId,
-      assetSymbol: addrAsset,
-      networkCode: addrNetworkCode,
+      assetSymbol: matchedNetwork.assetSymbol,
+      networkCode: matchedNetwork.code,
       address: addrValue,
       memoOrTag: addrMemo,
     });
@@ -125,8 +157,7 @@ export const AdminDepositsPage: React.FC = () => {
   };
 
   return (
-    <AdminLayout title="Deposit Verification & Network Rules">
-      <div className="space-y-5">
+    <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <button
@@ -608,7 +639,12 @@ export const AdminDepositsPage: React.FC = () => {
                     <select
                       id="admin-ast"
                       value={addrAsset}
-                      onChange={(e) => setAddrAsset(e.target.value)}
+                      onChange={(e) => {
+                        const nextAsset = e.target.value;
+                        setAddrAsset(nextAsset);
+                        const nextNetwork = networks.find((n) => n.assetSymbol === nextAsset);
+                        setAddrNetworkCode(nextNetwork?.code ?? '');
+                      }}
                       className="w-full h-11 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs"
                     >
                       {['USDT', 'BTC', 'ETH', 'SOL'].map((sym) => (
@@ -932,6 +968,28 @@ export const AdminDepositsPage: React.FC = () => {
           </div>
         )}
       </div>
+  );
+};
+
+export const AdminDepositsPage: React.FC = () => {
+  const state = useAppState();
+  return (
+    <AdminLayout title="Deposit Verification & Network Rules">
+      <AdminDepositsWorkspace
+        deposits={state.deposits}
+        networks={state.networks}
+        ledgerTransactions={state.ledgerTransactions}
+        profiles={state.profiles}
+        depositAddresses={state.depositAddresses}
+        receivingAddresses={state.receivingAddresses}
+        manualPurchaseOrders={state.manualPurchaseOrders}
+        confirmDepositFinality={state.confirmDepositFinality}
+        reviewDeposit={state.reviewDeposit}
+        updateNetworkConfig={state.updateNetworkConfig}
+        assignDepositAddress={state.assignDepositAddress}
+        saveReceivingAddress={state.saveReceivingAddress}
+        toggleReceivingAddressStatus={state.toggleReceivingAddressStatus}
+      />
     </AdminLayout>
   );
 };
