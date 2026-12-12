@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppState } from '../../context/AppStateContext';
+import type { NotificationItem } from '../../types/domain';
 import { exchangeService } from '../../services/platformService';
 import { getCurrentFrontendHostMode, getFrontendHostConfig } from '../../utils/hostnameRouting';
 
@@ -47,6 +48,148 @@ const ADMIN_NAV = [
   { to: '/admin/audit-logs', label: 'Audit Logs', icon: History },
   { to: '/admin/security', label: 'Security & Login Activity', icon: ShieldCheck },
 ];
+
+function formatNotificationTimestamp(iso?: string | null): string {
+  if (!iso) return '';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return parsed.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export interface AdminNotificationMenuProps {
+  open: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  recentNotifications: NotificationItem[];
+  unreadNotificationsCount: number;
+  onMarkRead: (id: string) => void | Promise<void>;
+  onMarkAllRead: () => void | Promise<void>;
+  onNavigate: (to: string) => void;
+  containerRef?: React.RefObject<HTMLDivElement | null>;
+}
+
+export const AdminNotificationMenu: React.FC<AdminNotificationMenuProps> = ({
+  open,
+  onToggle,
+  onClose,
+  recentNotifications,
+  unreadNotificationsCount,
+  onMarkRead,
+  onMarkAllRead,
+  onNavigate,
+  containerRef,
+}) => (
+  <div ref={containerRef} className="sm:relative">
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-label="Open admin notifications"
+      aria-expanded={open}
+      className="relative p-2 rounded-full hover:bg-[#E8EAEE] dark:hover:bg-[#242528] min-h-[40px] min-w-[40px] flex items-center justify-center"
+    >
+      <Bell className="w-5 h-5" />
+      {unreadNotificationsCount > 0 && (
+        <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded bg-[#F0525E] text-white text-[10px] font-mono-num font-bold flex items-center justify-center">
+          {unreadNotificationsCount}
+        </span>
+      )}
+    </button>
+
+    {open && (
+      <div
+        role="dialog"
+        aria-label="Admin notifications"
+        className="absolute inset-x-3 top-full mt-1.5 ml-auto w-auto max-w-sm max-h-[calc(100dvh-5rem)] flex flex-col sm:inset-x-auto sm:ml-0 sm:right-0 sm:w-96 sm:max-w-none rounded-xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#2A2C34] shadow-xl z-50 overflow-hidden"
+      >
+        <div className="px-4 py-3 border-b border-[#E2E4E9] dark:border-[#22242A] flex items-center justify-between gap-2 shrink-0 min-w-0">
+          <span className="text-xs font-semibold truncate">Admin Notifications</span>
+          {unreadNotificationsCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                void onMarkAllRead();
+              }}
+              className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap text-[11px] font-medium text-[#004AE2] dark:text-[#60A5FA] hover:underline"
+            >
+              <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Mark all read</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex-1 min-h-0 max-h-72 overflow-y-auto overscroll-contain divide-y divide-[#E2E4E9] dark:divide-[#1E2026]">
+          {recentNotifications.length === 0 ? (
+            <div className="p-4 text-xs text-[#686D76] dark:text-[#7E828A]">
+              No notifications recorded yet.
+            </div>
+          ) : (
+            recentNotifications.map((item) => {
+              const formattedTime = formatNotificationTimestamp(item.createdAt);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    void onMarkRead(item.id);
+                    onClose();
+                    onNavigate(
+                      item.category === 'Deposit'
+                        ? '/admin/deposits'
+                        : '/admin/notifications'
+                    );
+                  }}
+                  className="w-full text-left px-4 py-3 hover:bg-[#F4F5F7] dark:hover:bg-[#1A1C21] transition-colors min-w-0"
+                >
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="text-[11px] font-semibold text-[#004AE2] dark:text-[#60A5FA] truncate">
+                      {item.category}
+                    </span>
+                    <span className="text-[11px] text-[#686D76] dark:text-[#7E828A] shrink-0 whitespace-nowrap">
+                      {item.isRead ? 'Read' : 'Unread'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs font-semibold break-words [overflow-wrap:anywhere]">
+                    {item.title}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[#686D76] dark:text-[#7E828A] line-clamp-2 break-words [overflow-wrap:anywhere]">
+                    {item.message}
+                  </p>
+                  {formattedTime && (
+                    <p className="mt-1 text-[10px] font-mono-num text-[#686D76] dark:text-[#7E828A] truncate">
+                      {formattedTime}
+                    </p>
+                  )}
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        <div className="px-4 py-2.5 bg-[#F4F5F7] dark:bg-[#101114] border-t border-[#E2E4E9] dark:border-[#22242A] flex items-center justify-between gap-3 text-xs shrink-0 min-w-0">
+          <Link
+            to="/admin/deposits"
+            onClick={onClose}
+            className="font-medium text-[#004AE2] dark:text-[#60A5FA] hover:underline truncate"
+          >
+            Open deposit verification
+          </Link>
+          <Link
+            to="/admin/notifications"
+            onClick={onClose}
+            className="font-medium text-[#686D76] dark:text-[#9CA0A8] hover:underline shrink-0 whitespace-nowrap"
+          >
+            Campaigns
+          </Link>
+        </div>
+      </div>
+    )}
+  </div>
+);
 
 export const AdminLayout: React.FC<{
   title: string;
@@ -289,101 +432,17 @@ export const AdminLayout: React.FC<{
               {currentProfile.fullName} · {exchangeService.getRoleLabel(currentRole)}
             </span>
 
-            <div ref={notifContainerRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setNotifOpen((prev) => !prev)}
-                aria-label="Open admin notifications"
-                aria-expanded={notifOpen}
-                className="relative p-2 rounded-full hover:bg-[#E8EAEE] dark:hover:bg-[#242528] min-h-[40px] min-w-[40px] flex items-center justify-center"
-              >
-                <Bell className="w-5 h-5" />
-                {unreadNotificationsCount > 0 && (
-                  <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded bg-[#F0525E] text-white text-[10px] font-mono-num font-bold flex items-center justify-center">
-                    {unreadNotificationsCount}
-                  </span>
-                )}
-              </button>
-
-              {notifOpen && (
-                <div
-                  role="dialog"
-                  aria-label="Admin notifications"
-                  className="absolute right-0 mt-1.5 w-80 sm:w-96 rounded-xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#2A2C34] shadow-xl z-50 overflow-hidden"
-                >
-                  <div className="px-4 py-3 border-b border-[#E2E4E9] dark:border-[#22242A] flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold">Admin Notifications</span>
-                    {unreadNotificationsCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void markAllNotificationsRead();
-                        }}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#004AE2] dark:text-[#60A5FA] hover:underline"
-                      >
-                        <CheckCheck className="w-3.5 h-3.5" />
-                        <span>Mark all read</span>
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="max-h-72 overflow-y-auto divide-y divide-[#E2E4E9] dark:divide-[#1E2026]">
-                    {recentNotifications.length === 0 ? (
-                      <div className="p-4 text-xs text-[#686D76] dark:text-[#7E828A]">
-                        No notifications recorded yet.
-                      </div>
-                    ) : (
-                      recentNotifications.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            void markNotificationRead(item.id);
-                            setNotifOpen(false);
-                            navigate(
-                              item.category === 'Deposit'
-                                ? '/admin/deposits'
-                                : '/admin/notifications'
-                            );
-                          }}
-                          className="w-full text-left px-4 py-3 hover:bg-[#F4F5F7] dark:hover:bg-[#1A1C21] transition-colors"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-semibold text-[#004AE2] dark:text-[#60A5FA]">
-                              {item.category}
-                            </span>
-                            <span className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                              {item.isRead ? 'Read' : 'Unread'}
-                            </span>
-                          </div>
-                          <p className="mt-0.5 text-xs font-semibold truncate">{item.title}</p>
-                          <p className="mt-0.5 text-[11px] text-[#686D76] dark:text-[#7E828A] line-clamp-2">
-                            {item.message}
-                          </p>
-                        </button>
-                      ))
-                    )}
-                  </div>
-
-                  <div className="px-4 py-2.5 bg-[#F4F5F7] dark:bg-[#101114] border-t border-[#E2E4E9] dark:border-[#22242A] flex items-center justify-between text-xs">
-                    <Link
-                      to="/admin/deposits"
-                      onClick={() => setNotifOpen(false)}
-                      className="font-medium text-[#004AE2] dark:text-[#60A5FA] hover:underline"
-                    >
-                      Open deposit verification
-                    </Link>
-                    <Link
-                      to="/admin/notifications"
-                      onClick={() => setNotifOpen(false)}
-                      className="font-medium text-[#686D76] dark:text-[#9CA0A8] hover:underline"
-                    >
-                      Campaigns
-                    </Link>
-                  </div>
-                </div>
-              )}
-            </div>
+            <AdminNotificationMenu
+              open={notifOpen}
+              onToggle={() => setNotifOpen((prev) => !prev)}
+              onClose={() => setNotifOpen(false)}
+              recentNotifications={recentNotifications}
+              unreadNotificationsCount={unreadNotificationsCount}
+              onMarkRead={markNotificationRead}
+              onMarkAllRead={markAllNotificationsRead}
+              onNavigate={(to) => navigate(to)}
+              containerRef={notifContainerRef}
+            />
 
             <button
               type="button"
