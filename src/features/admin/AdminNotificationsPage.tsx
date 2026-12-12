@@ -7,6 +7,7 @@ import {
   SearchInput,
 } from '../../components/ui/CommonPrimitives';
 import { useAppState } from '../../context/AppStateContext';
+import { PushNotificationControl } from '../../components/PushNotificationControl';
 import type {
   AccountStatus,
   KycStatus,
@@ -151,6 +152,7 @@ export const AdminNotificationsPage: React.FC = () => {
   return (
     <AdminLayout title="Notification Management">
       <div className="space-y-6">
+        <PushNotificationControl scopeLabel="admin" />
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Compose Notification Campaign */}
           <form

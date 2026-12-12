@@ -230,6 +230,7 @@ interface AppStateContextValue {
     documentNumber: string;
   }) => Promise<ActionResult>;
   requestDepositAddress: (payload: { assetSymbol: string; networkCode: string }) => Promise<ActionResult>;
+  cancelDepositAddressRequest: (requestId: string, reason?: string) => Promise<ActionResult>;
   submitDeposit: (payload: { assetSymbol: string; networkCode: string; amount: number; txHash: string }) => Promise<ActionResult>;
   requestWithdrawal: (input: WithdrawalRequestInput) => Promise<ActionResult>;
   cancelWithdrawal: (withdrawalId: string) => Promise<ActionResult>;
@@ -268,7 +269,7 @@ interface AppStateContextValue {
   reviewKyc: (submissionId: string, decision: 'approved' | 'rejected', rejectionReason?: string) => Promise<ActionResult>;
   confirmDepositFinality: (depositId: string, confirmations?: number) => Promise<ActionResult>;
   reviewDeposit: (depositId: string, decision: 'approved' | 'rejected', adminNote: string) => Promise<ActionResult>;
-  assignDepositAddress: (payload: { userId: string; assetSymbol: string; networkCode: string; address: string; memoOrTag?: string }) => Promise<ActionResult>;
+  assignDepositAddress: (payload: { userId: string; assetSymbol: string; networkCode: string; address: string; memoOrTag?: string; requestId?: string }) => Promise<ActionResult>;
   saveReceivingAddress: (payload: {
     id?: string;
     assetSymbol: string;
@@ -916,6 +917,30 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     };
 
+    const onAddressRequestCancelled = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as {
+          request?: DepositAddressRequest;
+          notification?: NotificationItem | null;
+        };
+        const reqItem = payload?.request;
+        const notif = payload?.notification;
+        if (!reqItem || typeof reqItem.id !== 'string') return;
+        if (reqItem.userId !== currentUserId && currentRole === 'customer') return;
+
+        setDepositAddressRequests((prev) => [
+          reqItem,
+          ...prev.filter((r) => r.id !== reqItem.id),
+        ]);
+        if (notif && notif.userId === currentUserId) {
+          setNotifications((prev) => [notif, ...prev.filter((n) => n.id !== notif.id)]);
+        }
+        void refreshAccountDataRef.current();
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    };
+
     const onAddressAssigned = (event: MessageEvent) => {
       try {
         const payload = JSON.parse(event.data) as {
@@ -987,6 +1012,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
 
     es.addEventListener('deposit_address_request.created', onAddressRequestCreated as EventListener);
+    es.addEventListener('deposit_address_request.cancelled', onAddressRequestCancelled as EventListener);
     es.addEventListener('deposit_address.assigned', onAddressAssigned as EventListener);
     es.addEventListener('notification.created', onNotificationCreated as EventListener);
 
@@ -994,6 +1020,10 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       es.removeEventListener(
         'deposit_address_request.created',
         onAddressRequestCreated as EventListener
+      );
+      es.removeEventListener(
+        'deposit_address_request.cancelled',
+        onAddressRequestCancelled as EventListener
       );
       es.removeEventListener('deposit_address.assigned', onAddressAssigned as EventListener);
       es.removeEventListener('notification.created', onNotificationCreated as EventListener);
@@ -2019,6 +2049,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     networkCode: string;
     address: string;
     memoOrTag?: string;
+    requestId?: string;
   }): Promise<ActionResult> => {
     if (!currentProfile || !isAdmin) {
       return { ok: false, message: 'Unauthorized. Admin role required to assign deposit addresses.' };
@@ -2043,11 +2074,14 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       ]);
       const now = new Date().toISOString();
       setDepositAddressRequests((prev) =>
-        prev.map((r) =>
-          r.userId === saved.userId &&
-          r.assetSymbol === saved.assetSymbol &&
-          r.networkCode === saved.networkCode &&
-          r.status === 'PENDING'
+        prev.map((r) => {
+          const matches = payload.requestId
+            ? r.id === payload.requestId
+            : r.userId === saved.userId &&
+              r.assetSymbol === saved.assetSymbol &&
+              r.networkCode === saved.networkCode &&
+              r.status === 'PENDING';
+          return matches && r.status === 'PENDING'
             ? {
                 ...r,
                 status: 'FULFILLED',
@@ -2056,8 +2090,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 fulfilledAt: now,
                 updatedAt: now,
               }
-            : r
-        )
+            : r;
+        })
       );
       await refreshAccountData();
       return {
@@ -2114,11 +2148,14 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       ),
     ]);
     setDepositAddressRequests((prev) =>
-      prev.map((r) =>
-        r.userId === payload.userId &&
-        r.assetSymbol === newAddr.assetSymbol &&
-        r.networkCode === newAddr.networkCode &&
-        r.status === 'PENDING'
+      prev.map((r) => {
+        const matches = payload.requestId
+          ? r.id === payload.requestId
+          : r.userId === payload.userId &&
+            r.assetSymbol === newAddr.assetSymbol &&
+            r.networkCode === newAddr.networkCode &&
+            r.status === 'PENDING';
+        return matches && r.status === 'PENDING'
           ? {
               ...r,
               status: 'FULFILLED',
@@ -2127,8 +2164,8 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               fulfilledAt: now,
               updatedAt: now,
             }
-          : r
-      )
+          : r;
+      })
     );
     pushSystemNotification(
       payload.userId,
@@ -2137,6 +2174,52 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       'Deposit'
     );
     return { ok: true, message: `Successfully assigned ${newAddr.assetSymbol} (${newAddr.networkCode}) address to customer.` };
+  };
+
+  const cancelDepositAddressRequest = async (
+    requestId: string,
+    reason?: string
+  ): Promise<ActionResult> => {
+    if (!currentProfile || !isAdmin) {
+      return { ok: false, message: 'Unauthorized. Admin role required.' };
+    }
+
+    if (backendMode) {
+      const apiRes = await exchangeApi.cancelDepositAddressRequest(requestId, reason);
+      if (!apiRes.ok || !apiRes.data) {
+        return { ok: false, message: apiRes.message };
+      }
+      const updated = apiRes.data;
+      setDepositAddressRequests((prev) =>
+        prev.map((r) => (r.id === updated.id ? updated : r))
+      );
+      await refreshAccountData();
+      return { ok: true, message: 'Deposit address request cancelled successfully.' };
+    }
+
+    const now = new Date().toISOString();
+    let found = false;
+    setDepositAddressRequests((prev) =>
+      prev.map((r) => {
+        if (r.id === requestId && r.status === 'PENDING') {
+          found = true;
+          return {
+            ...r,
+            status: 'CANCELLED',
+            cancelledBy: currentProfile.id,
+            cancelledAt: now,
+            cancelReason: reason?.trim() || null,
+            updatedAt: now,
+          };
+        }
+        return r;
+      })
+    );
+
+    if (!found) {
+      return { ok: false, message: 'Request not found or already processed.' };
+    }
+    return { ok: true, message: 'Deposit address request cancelled successfully.' };
   };
 
   const requestWithdrawal = async (input: WithdrawalRequestInput): Promise<ActionResult> => {
@@ -4222,6 +4305,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     disableTwoFactor,
     submitKyc,
     requestDepositAddress,
+    cancelDepositAddressRequest,
     submitDeposit,
     requestWithdrawal,
     cancelWithdrawal,

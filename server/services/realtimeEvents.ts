@@ -9,11 +9,17 @@ import type {
 
 export type RealtimeEventType =
   | 'deposit_address_request.created'
+  | 'deposit_address_request.cancelled'
   | 'deposit_address.assigned'
   | 'notification.created';
 
 export interface DepositAddressRequestCreatedEventPayload {
   request: DepositAddressRequest;
+}
+
+export interface DepositAddressRequestCancelledEventPayload {
+  request: DepositAddressRequest;
+  notification?: NotificationItem | null;
 }
 
 export interface DepositAddressAssignedEventPayload {
@@ -28,6 +34,7 @@ export interface NotificationCreatedEventPayload {
 
 export interface RealtimeEventPayloadMap {
   'deposit_address_request.created': DepositAddressRequestCreatedEventPayload;
+  'deposit_address_request.cancelled': DepositAddressRequestCancelledEventPayload;
   'deposit_address.assigned': DepositAddressAssignedEventPayload;
   'notification.created': NotificationCreatedEventPayload;
 }

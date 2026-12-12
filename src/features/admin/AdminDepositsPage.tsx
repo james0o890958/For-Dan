@@ -23,6 +23,7 @@ export type AdminDepositsWorkspaceProps = Pick<
   | 'toggleReceivingAddressStatus'
 > & {
   depositAddressRequests?: DepositAddressRequest[];
+  cancelDepositAddressRequest?: (requestId: string, reason?: string) => Promise<{ ok: boolean; message: string }>;
 };
 
 export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
@@ -38,6 +39,7 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
   reviewDeposit,
   updateNetworkConfig,
   assignDepositAddress,
+  cancelDepositAddressRequest,
   saveReceivingAddress,
   toggleReceivingAddressStatus,
 }) => {
@@ -46,6 +48,11 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyDepositId, setBusyDepositId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
+  const [cancellingRequest, setCancellingRequest] = useState<DepositAddressRequest | null>(null);
+  const [cancelReasonInput, setCancelReasonInput] = useState('');
+  const [cancelBusy, setCancelBusy] = useState(false);
 
   const [addrCustomerUserId, setAddrCustomerUserId] = useState(profiles[0]?.id ?? '');
   const [addrAsset, setAddrAsset] = useState('USDT');
@@ -113,6 +120,7 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
   );
 
   const handlePrefillFromRequest = (reqItem: DepositAddressRequest) => {
+    setSelectedRequestId(reqItem.id);
     setAddrCustomerUserId(reqItem.userId);
     setAddrAsset(reqItem.assetSymbol);
     setAddrNetworkCode(reqItem.networkCode);
@@ -168,11 +176,25 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
       networkCode: matchedNetwork.code,
       address: addrValue,
       memoOrTag: addrMemo,
+      requestId: selectedRequestId ?? undefined,
     });
     setFeedback({ ok: res.ok, text: res.message });
     if (res.ok) {
       setAddrValue('');
       setAddrMemo('');
+      setSelectedRequestId(null);
+    }
+  };
+
+  const handleConfirmCancelRequest = async () => {
+    if (!cancellingRequest || !cancelDepositAddressRequest) return;
+    setCancelBusy(true);
+    const res = await cancelDepositAddressRequest(cancellingRequest.id, cancelReasonInput);
+    setCancelBusy(false);
+    setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok) {
+      setCancellingRequest(null);
+      setCancelReasonInput('');
     }
   };
 
@@ -675,7 +697,7 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
                     Address Requests ({sortedAddressRequests.length})
                   </h2>
                   <p className="text-xs text-[#686D76] dark:text-[#7E828A] mt-0.5">
-                    Customer deposit address requests appear here live. Assigning an address automatically fulfills the matching pending request.
+                    Customer deposit address requests appear here live. Assigning an address or cancelling a request updates status immediately.
                   </p>
                 </div>
                 {pendingAddressRequests.length > 0 && (
@@ -690,72 +712,152 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
                   No customer deposit address requests recorded yet.
                 </p>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="bg-[#E8EAEE] dark:bg-[#262629] text-left text-[#686D76] dark:text-[#7E828A]">
-                        <th className="py-3 px-4 font-medium">Customer</th>
-                        <th className="py-3 px-4 font-medium">Asset</th>
-                        <th className="py-3 px-4 font-medium">Network</th>
-                        <th className="py-3 px-4 font-medium">Request Date</th>
-                        <th className="py-3 px-4 font-medium">Status</th>
-                        <th className="py-3 px-4 font-medium text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
-                      {sortedAddressRequests.map((reqItem) => {
-                        const cust = profileMap.get(reqItem.userId);
-                        const customerName = reqItem.customerFullName || cust?.fullName || 'Customer';
-                        const customerEmail = reqItem.customerEmail || cust?.email || '—';
-                        return (
-                          <tr key={reqItem.id}>
-                            <td className="py-3 px-4">
-                              <p className="font-semibold">{customerName}</p>
-                              <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                <>
+                  {/* Mobile Cards (md:hidden) */}
+                  <div className="md:hidden divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
+                    {sortedAddressRequests.map((reqItem) => {
+                      const cust = profileMap.get(reqItem.userId);
+                      const customerName = reqItem.customerFullName || cust?.fullName || 'Customer';
+                      const customerEmail = reqItem.customerEmail || cust?.email || '—';
+                      return (
+                        <div key={reqItem.id} className="p-4 space-y-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="text-xs font-semibold text-[#111214] dark:text-white">
+                                {customerName}
+                              </p>
+                              <p className="text-[11px] text-[#686D76] dark:text-[#7E828A] font-mono-num">
                                 {customerEmail}
                               </p>
-                            </td>
-                            <td className="py-3 px-4 font-semibold">{reqItem.assetSymbol}</td>
-                            <td className="py-3 px-4 font-mono-num">{reqItem.networkCode}</td>
-                            <td className="py-3 px-4 text-[#686D76] dark:text-[#7E828A]">
+                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                                reqItem.status === 'PENDING'
+                                  ? 'bg-[#D97706]/15 text-[#D97706]'
+                                  : reqItem.status === 'FULFILLED'
+                                    ? 'bg-[#10C478]/15 text-[#10C478]'
+                                    : 'bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8]'
+                              }`}
+                            >
+                              {reqItem.status}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between text-xs gap-2">
+                            <span className="font-semibold text-[#004AE2] dark:text-[#60A5FA]">
+                              {reqItem.assetSymbol} · {reqItem.networkCode}
+                            </span>
+                            <span className="font-mono-num text-[11px] text-[#686D76] dark:text-[#7E828A]">
                               {new Date(reqItem.createdAt).toLocaleString()}
-                            </td>
-                            <td className="py-3 px-4">
-                              <span
-                                className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold uppercase ${
-                                  reqItem.status === 'PENDING'
-                                    ? 'bg-[#D97706]/15 text-[#D97706]'
-                                    : reqItem.status === 'FULFILLED'
-                                      ? 'bg-[#10C478]/15 text-[#10C478]'
-                                      : 'bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8]'
-                                }`}
+                            </span>
+                          </div>
+                          {reqItem.status === 'PENDING' && (
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => handlePrefillFromRequest(reqItem)}
+                                className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#004AE2] text-white text-xs font-semibold flex items-center justify-center"
                               >
-                                {reqItem.status}
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-right">
-                              {reqItem.status === 'PENDING' ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handlePrefillFromRequest(reqItem)}
-                                  className="px-3 py-1.5 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
+                                Assign Address
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCancellingRequest(reqItem);
+                                  setCancelReasonInput('');
+                                }}
+                                className="min-h-[44px] px-4 rounded-xl bg-[#E8EAEE] dark:bg-[#242528] text-[#F0525E] text-xs font-semibold flex items-center justify-center"
+                              >
+                                Cancel Request
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop Table (hidden md:block) */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="bg-[#E8EAEE] dark:bg-[#262629] text-left text-[#686D76] dark:text-[#7E828A]">
+                          <th className="py-3 px-4 font-medium">Customer</th>
+                          <th className="py-3 px-4 font-medium">Asset</th>
+                          <th className="py-3 px-4 font-medium">Network</th>
+                          <th className="py-3 px-4 font-medium">Request Date</th>
+                          <th className="py-3 px-4 font-medium">Status</th>
+                          <th className="py-3 px-4 font-medium text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
+                        {sortedAddressRequests.map((reqItem) => {
+                          const cust = profileMap.get(reqItem.userId);
+                          const customerName = reqItem.customerFullName || cust?.fullName || 'Customer';
+                          const customerEmail = reqItem.customerEmail || cust?.email || '—';
+                          return (
+                            <tr key={reqItem.id}>
+                              <td className="py-3 px-4">
+                                <p className="font-semibold">{customerName}</p>
+                                <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                                  {customerEmail}
+                                </p>
+                              </td>
+                              <td className="py-3 px-4 font-semibold">{reqItem.assetSymbol}</td>
+                              <td className="py-3 px-4 font-mono-num">{reqItem.networkCode}</td>
+                              <td className="py-3 px-4 text-[#686D76] dark:text-[#7E828A]">
+                                {new Date(reqItem.createdAt).toLocaleString()}
+                              </td>
+                              <td className="py-3 px-4">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold uppercase ${
+                                    reqItem.status === 'PENDING'
+                                      ? 'bg-[#D97706]/15 text-[#D97706]'
+                                      : reqItem.status === 'FULFILLED'
+                                        ? 'bg-[#10C478]/15 text-[#10C478]'
+                                        : 'bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8]'
+                                  }`}
                                 >
-                                  Assign Address
-                                </button>
-                              ) : (
-                                <span className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                                  {reqItem.fulfilledAt
-                                    ? `Fulfilled ${new Date(reqItem.fulfilledAt).toLocaleDateString()}`
-                                    : '—'}
+                                  {reqItem.status}
                                 </span>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                              </td>
+                              <td className="py-3 px-4 text-right">
+                                {reqItem.status === 'PENDING' ? (
+                                  <div className="flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePrefillFromRequest(reqItem)}
+                                      className="px-3.5 py-2 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
+                                    >
+                                      Assign Address
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setCancellingRequest(reqItem);
+                                        setCancelReasonInput('');
+                                      }}
+                                      className="px-3.5 py-2 rounded-full bg-[#E8EAEE] dark:bg-[#242528] text-[#F0525E] text-xs font-semibold hover:opacity-90"
+                                    >
+                                      Cancel Request
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                                    {reqItem.fulfilledAt
+                                      ? `Fulfilled ${new Date(reqItem.fulfilledAt).toLocaleDateString()}`
+                                      : reqItem.cancelledAt
+                                        ? `Cancelled ${new Date(reqItem.cancelledAt).toLocaleDateString()}`
+                                        : '—'}
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </section>
 
@@ -1124,7 +1226,55 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
             </div>
           </div>
         )}
-      </div>
+        {cancellingRequest && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cancel-request-dialog-title"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#24252C] p-6 space-y-4">
+            <h2 id="cancel-request-dialog-title" className="text-base font-semibold text-[#111214] dark:text-white">
+              Cancel Deposit Address Request
+            </h2>
+            <p className="text-xs text-[#686D76] dark:text-[#9CA0A8]">
+              Are you sure you want to cancel the request for {cancellingRequest.assetSymbol} ({cancellingRequest.networkCode})? The customer will be notified and can submit a new request.
+            </p>
+            <div>
+              <label htmlFor="cancel-reason-input" className="block text-xs font-medium mb-1">
+                Cancellation Reason (Optional)
+              </label>
+              <input
+                id="cancel-reason-input"
+                type="text"
+                value={cancelReasonInput}
+                onChange={(e) => setCancelReasonInput(e.target.value)}
+                placeholder="e.g. Network rules updated or duplicate request"
+                className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={cancelBusy}
+                onClick={() => setCancellingRequest(null)}
+                className="px-4 py-2.5 rounded-full text-xs font-medium bg-[#E8EAEE] dark:bg-[#242528] text-[#111214] dark:text-[#F4F5F7]"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={cancelBusy}
+                onClick={() => void handleConfirmCancelRequest()}
+                className="px-5 py-2.5 rounded-full text-xs font-semibold text-white bg-[#F0525E] hover:bg-[#dc3f4b] disabled:opacity-50"
+              >
+                {cancelBusy ? 'Cancelling...' : 'Confirm Cancellation'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -1145,6 +1295,7 @@ export const AdminDepositsPage: React.FC = () => {
         reviewDeposit={state.reviewDeposit}
         updateNetworkConfig={state.updateNetworkConfig}
         assignDepositAddress={state.assignDepositAddress}
+        cancelDepositAddressRequest={state.cancelDepositAddressRequest}
         saveReceivingAddress={state.saveReceivingAddress}
         toggleReceivingAddressStatus={state.toggleReceivingAddressStatus}
       />

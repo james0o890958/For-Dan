@@ -236,6 +236,9 @@ export interface DepositAddressRequest {
   assignedAddressId: string | null;
   fulfilledBy: string | null;
   fulfilledAt: string | null;
+  cancelledBy?: string | null;
+  cancelledAt?: string | null;
+  cancelReason?: string | null;
   createdAt: string;
   updatedAt: string;
 }

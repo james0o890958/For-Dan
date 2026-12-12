@@ -522,6 +522,15 @@ export const WalletDepositTab: React.FC<WalletDepositTabProps> = ({
                   {new Date(pendingAddressRequest.createdAt).toLocaleString()}
                 </p>
               </div>
+            ) : latestAddressRequest?.status === 'CANCELLED' ? (
+              <div className="space-y-2">
+                <p role="status" className="text-xs font-medium text-[#F0525E]">
+                  Your previous deposit address request was cancelled{latestAddressRequest.cancelReason ? `: ${latestAddressRequest.cancelReason}` : '.'} You can request a new personal address below.
+                </p>
+                <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                  Asset &amp; Network: <strong className="text-[#111214] dark:text-white">{depAsset} · {guidance.networkLabel}</strong>
+                </p>
+              </div>
             ) : (
               <p className="text-xs text-[#686D76] dark:text-[#7E828A] leading-relaxed">
                 You need an assigned personal deposit address before sending {depAsset} on{' '}

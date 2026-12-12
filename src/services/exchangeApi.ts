@@ -405,7 +405,13 @@ export const exchangeApi = {
     networkCode: string;
     address: string;
     memoOrTag?: string;
+    requestId?: string;
   }) => apiRequest<DepositAddress>('/api/admin/deposits/addresses', { method: 'POST', body: payload }),
+  cancelDepositAddressRequest: (requestId: string, reason?: string) =>
+    apiRequest<DepositAddressRequest>(`/api/admin/deposits/address-requests/${encodeURIComponent(requestId)}/cancel`, {
+      method: 'POST',
+      body: { reason },
+    }),
   confirmDepositFinality: (depositId: string, confirmations?: number, idempotencyKey?: string) =>
     apiRequest<DepositRecord>(
       `/api/admin/deposits/${encodeURIComponent(depositId)}/confirm-finality`,

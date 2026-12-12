@@ -156,6 +156,9 @@ function mapDepositAddressRequestRow(row: Record<string, unknown>): DepositAddre
     assignedAddressId: row.assigned_address_id ? String(row.assigned_address_id) : null,
     fulfilledBy: row.fulfilled_by ? String(row.fulfilled_by) : null,
     fulfilledAt: toIso(row.fulfilled_at),
+    cancelledBy: row.cancelled_by ? String(row.cancelled_by) : null,
+    cancelledAt: toIso(row.cancelled_at),
+    cancelReason: row.cancel_reason ? String(row.cancel_reason) : null,
     createdAt: toIso(row.created_at) ?? '',
     updatedAt: toIso(row.updated_at) ?? '',
   };
@@ -380,6 +383,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           client.query(
             `SELECT id, user_id, asset_symbol, network_code, status, assigned_address_id,
                     fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                    cancelled_by, cancelled_at::text AS cancelled_at, cancel_reason,
                     created_at::text AS created_at, updated_at::text AS updated_at
              FROM public.deposit_address_requests
              WHERE user_id = $1
@@ -471,6 +475,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
         const result = await client.query(
           `SELECT id, user_id, asset_symbol, network_code, status, assigned_address_id,
                   fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                  cancelled_by, cancelled_at::text AS cancelled_at, cancel_reason,
                   created_at::text AS created_at, updated_at::text AS updated_at
            FROM public.deposit_address_requests
            WHERE user_id = $1
@@ -592,6 +597,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
              ) VALUES ($1, $2, $3, $4, 'PENDING')
              RETURNING id, user_id, asset_symbol, network_code, status, assigned_address_id,
                        fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                       cancelled_by, cancelled_at::text AS cancelled_at, cancel_reason,
                        created_at::text AS created_at, updated_at::text AS updated_at`,
             [reqId, actor.userId, net.asset_symbol, net.code]
           );
@@ -1144,6 +1150,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           `SELECT r.id, r.user_id, r.asset_symbol, r.network_code, r.status,
                   r.assigned_address_id, r.fulfilled_by,
                   r.fulfilled_at::text AS fulfilled_at,
+                  r.cancelled_by, r.cancelled_at::text AS cancelled_at, r.cancel_reason,
                   r.created_at::text AS created_at,
                   r.updated_at::text AS updated_at,
                   p.email AS customer_email,
@@ -1160,6 +1167,213 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
     })
   );
 
+  // Admin: cancel a pending deposit address request (preserves record & audit log)
+  router.post(
+    '/admin/deposits/address-requests/:id/cancel',
+    auth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const requestId = req.params.id;
+      if (!UUID_REGEX.test(requestId)) {
+        res.status(404).json({ ok: false, code: 'NOT_FOUND', message: 'Deposit address request not found.' });
+        return;
+      }
+
+      const rawReason = req.body?.reason;
+      const cleanedReason =
+        typeof rawReason === 'string' ? rawReason.trim().slice(0, 300) : '';
+
+      try {
+        const outcome = await runInTx(async (client) => {
+          const preRes = await client.query<{ user_id: string }>(
+            `SELECT user_id FROM public.deposit_address_requests WHERE id = $1`,
+            [requestId]
+          );
+          if (preRes.rows.length === 0) {
+            return {
+              status: 404,
+              code: 'NOT_FOUND',
+              message: 'Deposit address request not found.',
+            } as const;
+          }
+
+          const ownerUserId = String(preRes.rows[0].user_id);
+          await client.query('SELECT public.acquire_user_account_lock($1)', [ownerUserId]);
+
+          const lockedRes = await client.query(
+            `SELECT id, user_id, asset_symbol, network_code, status, assigned_address_id,
+                    fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                    cancelled_by, cancelled_at::text AS cancelled_at, cancel_reason,
+                    created_at::text AS created_at, updated_at::text AS updated_at
+             FROM public.deposit_address_requests
+             WHERE id = $1
+             FOR UPDATE`,
+            [requestId]
+          );
+          const locked = lockedRes.rows[0];
+          if (!locked) {
+            return {
+              status: 404,
+              code: 'NOT_FOUND',
+              message: 'Deposit address request not found.',
+            } as const;
+          }
+
+          const currentStatus = String(locked.status);
+          if (currentStatus === 'FULFILLED') {
+            return {
+              status: 409,
+              code: 'INVALID_TRANSITION',
+              message: 'Cannot cancel a deposit address request that has already been fulfilled.',
+            } as const;
+          }
+          if (currentStatus === 'CANCELLED') {
+            return {
+              status: 409,
+              code: 'INVALID_TRANSITION',
+              message: 'This deposit address request has already been cancelled.',
+            } as const;
+          }
+          if (currentStatus !== 'PENDING') {
+            return {
+              status: 409,
+              code: 'INVALID_TRANSITION',
+              message: 'Only pending deposit address requests can be cancelled.',
+            } as const;
+          }
+
+          const custRes = await client.query<{
+            id: string;
+            public_user_id: string;
+            full_name: string;
+            email: string;
+          }>(
+            `SELECT id, public_user_id, full_name, email
+             FROM public.profiles
+             WHERE id = $1
+             FOR KEY SHARE`,
+            [ownerUserId]
+          );
+          const customer = custRes.rows[0];
+
+          const updRes = await client.query(
+            `UPDATE public.deposit_address_requests
+             SET status = 'CANCELLED',
+                 cancelled_by = $2,
+                 cancelled_at = NOW(),
+                 cancel_reason = $3,
+                 updated_at = NOW()
+             WHERE id = $1 AND status = 'PENDING'
+             RETURNING id, user_id, asset_symbol, network_code, status, assigned_address_id,
+                       fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                       cancelled_by, cancelled_at::text AS cancelled_at, cancel_reason,
+                       created_at::text AS created_at, updated_at::text AS updated_at`,
+            [requestId, actor.userId, cleanedReason || null]
+          );
+
+          if (updRes.rows.length === 0) {
+            return {
+              status: 409,
+              code: 'CONFLICT',
+              message: 'Deposit address request state changed concurrently. Refresh and retry.',
+            } as const;
+          }
+
+          const customerRequest = mapDepositAddressRequestRow(updRes.rows[0]);
+          const enrichedRequest: DepositAddressRequest = {
+            ...customerRequest,
+            customerFullName: customer?.full_name ?? null,
+            customerEmail: customer?.email ?? null,
+            customerPublicUserId: customer?.public_user_id ?? null,
+          };
+
+          await client.query(
+            `INSERT INTO public.admin_audit_logs (
+               admin_user_id, admin_label, action, affected_user_id, affected_public_user_id,
+               record_type, record_id, details
+             ) VALUES ($1, $2, 'DEPOSIT_ADDRESS_REQUEST_CANCELLED', $3, $4, 'deposit_address_requests', $5, $6)`,
+            [
+              actor.userId,
+              `${actor.fullName} (${actor.role})`,
+              ownerUserId,
+              customer?.public_user_id ?? null,
+              customerRequest.id,
+              `Cancelled ${customerRequest.assetSymbol} (${customerRequest.networkCode}) deposit address request${
+                cleanedReason ? `: ${cleanedReason}` : ''
+              }.`,
+            ]
+          );
+
+          const notifBody = cleanedReason
+            ? `Your ${customerRequest.assetSymbol} (${customerRequest.networkCode}) deposit address request was cancelled. Reason: ${cleanedReason}. You can submit a new request anytime.`
+            : `Your ${customerRequest.assetSymbol} (${customerRequest.networkCode}) deposit address request was cancelled by an administrator. You can submit a new request anytime.`;
+
+          const notifRes = await client.query(
+            `INSERT INTO public.notifications (user_id, title, message, category)
+             VALUES ($1, $2, $3, 'Deposit')
+             RETURNING id, campaign_id, user_id, title, message, category, is_read,
+                       read_at::text AS read_at, created_at::text AS created_at`,
+            [
+              ownerUserId,
+              `Deposit Address Request Cancelled (${customerRequest.assetSymbol} · ${customerRequest.networkCode})`,
+              notifBody,
+            ]
+          );
+          const notification = notifRes.rows[0] ? mapNotificationRow(notifRes.rows[0]) : null;
+
+          return {
+            status: 200,
+            customerRequest,
+            enrichedRequest,
+            notification,
+          } as const;
+        });
+
+        if ('code' in outcome) {
+          res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+          return;
+        }
+
+        bus.publishToAdmins('deposit_address_request.cancelled', {
+          request: outcome.enrichedRequest,
+        });
+        bus.publishToUser(outcome.customerRequest.userId, 'deposit_address_request.cancelled', {
+          request: outcome.customerRequest,
+          notification: outcome.notification,
+        });
+
+        if (outcome.notification) {
+          bus.publishToUser(outcome.customerRequest.userId, 'notification.created', {
+            notification: outcome.notification,
+          });
+          dispatchPushPostCommit(
+            outcome.customerRequest.userId,
+            {
+              title: 'Deposit Address Request Cancelled',
+              body: `Your ${outcome.customerRequest.assetSymbol} (${outcome.customerRequest.networkCode}) deposit address request was cancelled.`,
+              url: '/deposit',
+            },
+            options?.sendPushFn
+          );
+        }
+
+        res.json({
+          ok: true,
+          message: 'Deposit address request cancelled.',
+          data: outcome.enrichedRequest,
+        });
+      } catch (err) {
+        const mapped = classifyPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ ok: false, code: mapped.code, message: mapped.message });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
   // Admin: assign genuine deposit address to a customer
   router.post(
     '/admin/deposits/addresses',
@@ -1167,15 +1381,21 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
     requireAdmin,
     asyncHandler(async (req, res) => {
       const actor = req.auth!;
-      const { userId, assetSymbol, networkCode, address, memoOrTag } = req.body ?? {};
+      const { userId, assetSymbol, networkCode, address, memoOrTag, requestId } = req.body ?? {};
       const cleanedUserId = typeof userId === 'string' ? userId.trim() : '';
       const cleanedAsset = typeof assetSymbol === 'string' ? assetSymbol.trim().toUpperCase() : '';
       const cleanedNet = typeof networkCode === 'string' ? networkCode.trim().toUpperCase() : '';
       const cleanedAddress = typeof address === 'string' ? address.trim() : '';
       const cleanedMemo = typeof memoOrTag === 'string' && memoOrTag.trim() ? memoOrTag.trim() : null;
+      const cleanedRequestId =
+        typeof requestId === 'string' && requestId.trim() ? requestId.trim() : null;
 
       if (!UUID_REGEX.test(cleanedUserId)) {
         res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Valid customer userId is required.' });
+        return;
+      }
+      if (cleanedRequestId && !UUID_REGEX.test(cleanedRequestId)) {
+        res.status(400).json({ ok: false, code: 'VALIDATION_ERROR', message: 'Invalid requestId format.' });
         return;
       }
       if (!cleanedAsset || !cleanedNet || !cleanedAddress) {
@@ -1237,6 +1457,55 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             } as const;
           }
 
+          if (cleanedRequestId) {
+            const reqCheckRes = await client.query<{
+              id: string;
+              user_id: string;
+              asset_symbol: string;
+              network_code: string;
+              status: string;
+            }>(
+              `SELECT id, user_id, asset_symbol, network_code, status
+               FROM public.deposit_address_requests
+               WHERE id = $1
+               FOR UPDATE`,
+              [cleanedRequestId]
+            );
+            const targetReq = reqCheckRes.rows[0];
+            if (!targetReq) {
+              return {
+                status: 404,
+                code: 'NOT_FOUND',
+                message: 'Deposit address request not found.',
+              } as const;
+            }
+            if (
+              targetReq.user_id !== cleanedUserId ||
+              targetReq.asset_symbol !== net.asset_symbol ||
+              targetReq.network_code !== net.code
+            ) {
+              return {
+                status: 409,
+                code: 'CONFLICT',
+                message: 'Selected request does not match the customer, asset, or network.',
+              } as const;
+            }
+            if (targetReq.status === 'CANCELLED') {
+              return {
+                status: 409,
+                code: 'INVALID_TRANSITION',
+                message: 'This deposit address request has been cancelled and cannot be fulfilled.',
+              } as const;
+            }
+            if (targetReq.status !== 'PENDING') {
+              return {
+                status: 409,
+                code: 'INVALID_TRANSITION',
+                message: 'This deposit address request has already been fulfilled.',
+              } as const;
+            }
+          }
+
           try {
             const regex = new RegExp(net.address_regex);
             if (!regex.test(cleanedAddress)) {
@@ -1275,22 +1544,42 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           );
           const savedAddr = mapDepositAddressRow(upsertRes.rows[0]);
 
-          const fulfillRes = await client.query(
-            `UPDATE public.deposit_address_requests
-             SET status = 'FULFILLED',
-                 assigned_address_id = $4,
-                 fulfilled_by = $5,
-                 fulfilled_at = NOW(),
-                 updated_at = NOW()
-             WHERE user_id = $1
-               AND asset_symbol = $2
-               AND network_code = $3
-               AND status = 'PENDING'
-             RETURNING id, user_id, asset_symbol, network_code, status, assigned_address_id,
-                       fulfilled_by, fulfilled_at::text AS fulfilled_at,
-                       created_at::text AS created_at, updated_at::text AS updated_at`,
-            [cleanedUserId, net.asset_symbol, net.code, savedAddr.id, actor.userId]
-          );
+          const fulfillRes = cleanedRequestId
+            ? await client.query(
+                `UPDATE public.deposit_address_requests
+                 SET status = 'FULFILLED',
+                     assigned_address_id = $4,
+                     fulfilled_by = $5,
+                     fulfilled_at = NOW(),
+                     updated_at = NOW()
+                 WHERE id = $6
+                   AND user_id = $1
+                   AND asset_symbol = $2
+                   AND network_code = $3
+                   AND status = 'PENDING'
+                 RETURNING id, user_id, asset_symbol, network_code, status, assigned_address_id,
+                           fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                           cancelled_by, cancelled_at::text AS cancelled_at, cancel_reason,
+                           created_at::text AS created_at, updated_at::text AS updated_at`,
+                [cleanedUserId, net.asset_symbol, net.code, savedAddr.id, actor.userId, cleanedRequestId]
+              )
+            : await client.query(
+                `UPDATE public.deposit_address_requests
+                 SET status = 'FULFILLED',
+                     assigned_address_id = $4,
+                     fulfilled_by = $5,
+                     fulfilled_at = NOW(),
+                     updated_at = NOW()
+                 WHERE user_id = $1
+                   AND asset_symbol = $2
+                   AND network_code = $3
+                   AND status = 'PENDING'
+                 RETURNING id, user_id, asset_symbol, network_code, status, assigned_address_id,
+                           fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                           cancelled_by, cancelled_at::text AS cancelled_at, cancel_reason,
+                           created_at::text AS created_at, updated_at::text AS updated_at`,
+                [cleanedUserId, net.asset_symbol, net.code, savedAddr.id, actor.userId]
+              );
           const fulfilledRequest: DepositAddressRequest | null = fulfillRes.rows[0]
             ? {
                 ...mapDepositAddressRequestRow(fulfillRes.rows[0]),

@@ -19,16 +19,9 @@ import {
   KycStatusLabel,
   LanguageModal,
 } from '../../components/ui/CommonPrimitives';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useAppState } from '../../context/AppStateContext';
-import {
-  disableWebPushNotifications,
-  enableWebPushNotifications,
-  formatPushStatusLabel,
-  IOS_HOMESCREEN_NOTIFICATION_MESSAGE,
-  resolvePushState,
-  type PushStateSnapshot,
-} from '../../utils/webPushClient';
+import { PushNotificationControl } from '../../components/PushNotificationControl';
 import type { NotificationItem } from '../../types/domain';
 
 export const NotificationsPage: React.FC = () => {
@@ -206,26 +199,6 @@ export const SettingsPage: React.FC = () => {
   const [currentPwd, setCurrentPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
   const [pwdMsg, setPwdMsg] = useState<string | null>(null);
-  const [pushState, setPushState] = useState<PushStateSnapshot>({
-    supported: false,
-    permission: 'unsupported',
-    subscribed: false,
-    status: 'not_supported',
-    endpoint: null,
-    iosInstallRequired: false,
-  });
-  const [pushBusy, setPushBusy] = useState(false);
-  const [pushMsg, setPushMsg] = useState<{ ok: boolean; text: string } | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    void resolvePushState().then((snapshot) => {
-      if (active) setPushState(snapshot);
-    });
-    return () => {
-      active = false;
-    };
-  }, [currentProfile?.id]);
 
   if (!currentProfile) {
     return (
@@ -364,87 +337,7 @@ export const SettingsPage: React.FC = () => {
             </div>
 
             {/* Browser Push Notifications */}
-            <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Bell className="w-4 h-4 shrink-0 text-[#004AE2] dark:text-[#60A5FA]" />
-                  <div>
-                    <p className="text-xs font-semibold">Push Notifications</p>
-                    <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
-                      {pushState.status === 'on'
-                        ? 'Real-time account and transaction alerts are active on this device.'
-                        : pushState.status === 'blocked'
-                          ? 'Notifications are blocked in your browser settings. Allow notifications for this site to turn them on.'
-                          : pushState.iosInstallRequired
-                            ? IOS_HOMESCREEN_NOTIFICATION_MESSAGE
-                            : pushState.status === 'not_supported'
-                              ? 'Web push notifications are not supported in this browser.'
-                              : 'Get instant alerts on this device when account, deposit, withdrawal, or trade updates happen.'}
-                    </p>
-                  </div>
-                </div>
-                <span
-                  className={`text-xs font-semibold ${
-                    pushState.status === 'on'
-                      ? 'text-[#10C478]'
-                      : pushState.status === 'blocked'
-                        ? 'text-[#F0525E]'
-                        : 'text-[#686D76] dark:text-[#9CA0A8]'
-                  }`}
-                >
-                  {formatPushStatusLabel(pushState.status)}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  disabled={
-                    pushBusy ||
-                    pushState.status === 'blocked' ||
-                    pushState.status === 'not_supported'
-                  }
-                  onClick={async () => {
-                    setPushBusy(true);
-                    setPushMsg(null);
-                    const result =
-                      pushState.status === 'on'
-                        ? await disableWebPushNotifications()
-                        : await enableWebPushNotifications();
-                    const refreshed = await resolvePushState();
-                    setPushState(refreshed);
-                    setPushBusy(false);
-                    setPushMsg({ ok: result.ok, text: result.message });
-                  }}
-                  className={`px-4 h-9 rounded-full text-xs font-semibold disabled:opacity-55 ${
-                    pushState.status === 'on'
-                      ? 'bg-[#E8EAEE] dark:bg-[#242528] text-[#111214] dark:text-[#F4F5F7]'
-                      : 'bg-[#004AE2] text-white hover:bg-[#003ec0]'
-                  }`}
-                >
-                  {pushBusy
-                    ? 'Updating...'
-                    : pushState.status === 'on'
-                      ? 'Turn off notifications'
-                      : pushState.status === 'blocked'
-                        ? 'Blocked by browser'
-                        : pushState.status === 'not_supported'
-                          ? 'Not supported'
-                          : 'Turn on notifications'}
-                </button>
-              </div>
-
-              {pushMsg && (
-                <p
-                  role="status"
-                  className={`text-xs font-medium ${
-                    pushMsg.ok ? 'text-[#10C478]' : 'text-[#F0525E]'
-                  }`}
-                >
-                  {pushMsg.text}
-                </p>
-              )}
-            </div>
+            <PushNotificationControl scopeLabel="customer" userKey={currentProfile.id} />
 
             {/* Optional Authenticator App (TOTP) */}
             <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-4 space-y-3">

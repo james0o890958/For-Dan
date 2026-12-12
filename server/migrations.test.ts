@@ -285,6 +285,7 @@ test('Phase 1 (006): passes structural SQL validation, ordering after 005, and s
     '015_automatic_withdrawals.sql',
     '016_deposit_address_requests.sql',
     '017_push_subscriptions.sql',
+    '018_deposit_address_request_cancellation.sql',
   ]);
 
   for (const fn of [

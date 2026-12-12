@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { sendNotification } from 'web-push';
 import type { Pool } from 'pg';
 import { getEnvConfig } from '../config';

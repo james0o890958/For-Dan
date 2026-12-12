@@ -229,5 +229,6 @@ test('listSqlMigrationFiles discovers all ordered versioned SQL migrations', asy
     '015_automatic_withdrawals.sql',
     '016_deposit_address_requests.sql',
     '017_push_subscriptions.sql',
+    '018_deposit_address_request_cancellation.sql',
   ]);
 });

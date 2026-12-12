@@ -139,6 +139,18 @@ export function isPushSupported(env?: BrowserPushEnv): boolean {
   return typeof notificationObj.requestPermission === 'function';
 }
 
+export function getCurrentPushOrigin(env?: BrowserPushEnv): string {
+  const { windowObj } = getEnvRefs(env);
+  if (windowObj && 'location' in windowObj && windowObj.location && typeof (windowObj.location as { origin?: string }).origin === 'string') {
+    return (windowObj.location as { origin: string }).origin;
+  }
+  if (typeof window !== 'undefined' && window.location && window.location.origin) {
+    return window.location.origin;
+  }
+  return '';
+}
+
+
 export function formatPushStatusLabel(status: PushUiStatus): string {
   switch (status) {
     case 'on':

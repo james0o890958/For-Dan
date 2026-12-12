@@ -3,6 +3,7 @@ import { Shield, ShieldAlert, ShieldCheck, RefreshCw, X, Globe, Server, AlertCir
 import { AdminLayout } from '../../components/layout/AdminLayout';
 import { EmptyState, SearchInput } from '../../components/ui/CommonPrimitives';
 import { exchangeApi, type AuthSecurityEventRecord, type SecurityProviderStatusPayload } from '../../services/exchangeApi';
+import { PushNotificationControl } from '../../components/PushNotificationControl';
 
 export const AdminSecurityPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
@@ -105,6 +106,8 @@ export const AdminSecurityPage: React.FC = () => {
   return (
     <AdminLayout title="Security &amp; Login Activity">
       <div className="space-y-6">
+        <PushNotificationControl scopeLabel="admin" />
+
         {/* Provider Status & Geolocation Config Bar */}
         <div className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">

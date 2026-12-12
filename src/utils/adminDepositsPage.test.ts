@@ -470,6 +470,7 @@ test('Admin Address Requests section shows customer details, pending banner, and
     networkCode: 'BTC',
     address: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
     memoOrTag: '',
+    requestId: 'dar-1',
   });
 });
 
