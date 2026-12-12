@@ -87,6 +87,37 @@ export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuf
   return outputArray;
 }
 
+export function isValidVapidPublicKey(rawKey: unknown): boolean {
+  if (typeof rawKey !== 'string') return false;
+  const trimmed = rawKey.trim();
+  if (!trimmed || /[\r\n\0\s]/.test(trimmed)) return false;
+  if (!/^[A-Za-z0-9_-]+=*$/.test(trimmed)) return false;
+
+  try {
+    const padding = '='.repeat((4 - (trimmed.length % 4)) % 4);
+    const base64 = (trimmed + padding).replace(/-/g, '+').replace(/_/g, '/');
+    let bytes: Uint8Array;
+    if (typeof atob === 'function') {
+      const binary = atob(base64);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+    } else if (typeof Buffer !== 'undefined') {
+      bytes = new Uint8Array(Buffer.from(base64, 'base64'));
+    } else {
+      return false;
+    }
+
+    if (bytes.length !== 65 || bytes[0] !== 0x04) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function getEnvRefs(env?: BrowserPushEnv) {
   const windowObj =
     env?.windowObj !== undefined
@@ -299,11 +330,11 @@ export async function enableWebPushNotifications(deps?: {
     subscription = await registration.pushManager.getSubscription();
     if (!subscription) {
       const keyRes = await getPublicKeyFn();
-      if (!keyRes.ok || !keyRes.data?.publicKey) {
+      if (!keyRes.ok || !keyRes.data?.publicKey || !isValidVapidPublicKey(keyRes.data.publicKey)) {
         return {
           ok: false,
           status: 'off',
-          message: keyRes.message || 'Push notifications are not configured on the server.',
+          message: keyRes.message || 'Server VAPID public key is missing or invalid.',
         };
       }
       subscription = await registration.pushManager.subscribe({

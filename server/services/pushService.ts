@@ -140,9 +140,45 @@ export function isValidVapidSubject(subject: string | null | undefined): boolean
   }
 }
 
+export function isValidVapidPublicKey(rawKey: unknown): boolean {
+  if (typeof rawKey !== 'string') return false;
+  const trimmed = rawKey.trim();
+  if (!trimmed || /[\r\n\0\s]/.test(trimmed)) return false;
+  if (!/^[A-Za-z0-9_-]+=*$/.test(trimmed)) return false;
+
+  try {
+    const padding = '='.repeat((4 - (trimmed.length % 4)) % 4);
+    const base64 = (trimmed + padding).replace(/-/g, '+').replace(/_/g, '/');
+    let bytes: Uint8Array;
+    if (typeof Buffer !== 'undefined') {
+      bytes = new Uint8Array(Buffer.from(base64, 'base64'));
+    } else if (typeof atob === 'function') {
+      const binary = atob(base64);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+    } else {
+      return false;
+    }
+
+    if (bytes.length !== 65 || bytes[0] !== 0x04) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function getServerVapidConfig(): ServerVapidConfig | null {
   const env = getEnvConfig();
-  if (!env.vapidPublicKey || !env.vapidPrivateKey || !isValidVapidSubject(env.vapidSubject)) {
+  if (
+    !env.vapidPublicKey ||
+    !env.vapidPrivateKey ||
+    !isValidVapidPublicKey(env.vapidPublicKey) ||
+    !isValidVapidSubject(env.vapidSubject)
+  ) {
     return null;
   }
   return {

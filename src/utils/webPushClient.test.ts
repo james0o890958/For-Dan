@@ -6,6 +6,7 @@ import {
   disableWebPushNotifications,
   enableWebPushNotifications,
   formatPushStatusLabel,
+  isValidVapidPublicKey,
   IOS_HOMESCREEN_NOTIFICATION_MESSAGE,
   resolvePushState,
   shouldShowIosHomeScreenHint,
@@ -159,11 +160,15 @@ test('enableWebPushNotifications requests permission only on toggle click and po
 
   const result = await enableWebPushNotifications({
     env: fake.env,
-    getPublicKeyFn: async () => ({
-      ok: true,
-      message: 'ok',
-      data: { publicKey: Buffer.alloc(65, 3).toString('base64url') },
-    }),
+    getPublicKeyFn: async () => {
+      const validBuf = Buffer.alloc(65);
+      validBuf[0] = 0x04;
+      return {
+        ok: true,
+        message: 'ok',
+        data: { publicKey: validBuf.toString('base64url') },
+      };
+    },
     subscribeApiFn: async (subscription) => {
       posted.push(subscription);
       return { ok: true, message: 'ok' };
@@ -240,10 +245,12 @@ test('13: Logout cleanup is best-effort, calls DELETE /api/push/subscribe, and n
 });
 
 test('urlBase64ToUint8Array decodes VAPID base64url key cleanly and public sw.js validates click URLs', async () => {
-  const sampleKey = Buffer.alloc(65, 5).toString('base64url');
+  const validKeyBuf = Buffer.alloc(65);
+  validKeyBuf[0] = 0x04;
+  const sampleKey = validKeyBuf.toString('base64url');
   const bytes = urlBase64ToUint8Array(sampleKey);
   assert.equal(bytes.length, 65);
-  assert.equal(bytes[0], 5);
+  assert.equal(bytes[0], 0x04);
 
   const swSource = await fs.readFile(path.resolve(process.cwd(), 'public', 'sw.js'), 'utf8');
   assert.match(swSource, /addEventListener\('push'/);
@@ -251,3 +258,34 @@ test('urlBase64ToUint8Array decodes VAPID base64url key cleanly and public sw.js
   assert.match(swSource, /resolved\.origin !== self\.location\.origin/);
   assert.doesNotMatch(swSource, /addEventListener\('fetch'/);
 });
+
+test('isValidVapidPublicKey validates valid, malformed, missing, and incorrect key lengths correctly', () => {
+  // Valid 65-byte uncompressed P-256 public key starting with 0x04
+  const validBuf = Buffer.alloc(65);
+  validBuf[0] = 0x04;
+  const validKey = validBuf.toString('base64url');
+  assert.equal(isValidVapidPublicKey(validKey), true);
+
+  // Missing keys
+  assert.equal(isValidVapidPublicKey(''), false);
+  assert.equal(isValidVapidPublicKey(null), false);
+  assert.equal(isValidVapidPublicKey(undefined), false);
+  assert.equal(isValidVapidPublicKey('   '), false);
+
+  // Malformed keys (invalid base64 / special chars)
+  assert.equal(isValidVapidPublicKey('invalid!!!key'), false);
+
+  // Incorrect key lengths & formatting
+  const shortBuf = Buffer.alloc(32);
+  shortBuf[0] = 0x04;
+  assert.equal(isValidVapidPublicKey(shortBuf.toString('base64url')), false);
+
+  const buf64 = Buffer.alloc(64);
+  buf64[0] = 0x04;
+  assert.equal(isValidVapidPublicKey(buf64.toString('base64url')), false);
+
+  const wrongStartBuf = Buffer.alloc(65);
+  wrongStartBuf[0] = 0x02; // compressed key prefix instead of 0x04
+  assert.equal(isValidVapidPublicKey(wrongStartBuf.toString('base64url')), false);
+});
+
