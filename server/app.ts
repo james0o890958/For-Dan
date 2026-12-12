@@ -28,7 +28,10 @@ import referralsRoutes, { createReferralsRouter } from './routes/referrals';
 import securityRoutes, { createSecurityRouter } from './routes/security';
 import tradingRoutes, { createTradingRouter } from './routes/trading';
 import withdrawalsRoutes, { createWithdrawalsRouter } from './routes/withdrawals';
+import pushRoutes, { createPushRouter } from './routes/push';
 import { getMarketHealthSummary } from './services/marketFeed';
+import type { SendPushToUserFn } from './services/pushService';
+import type { RealtimeEventBus } from './services/realtimeEvents';
 import { testSupabaseAuthHealth } from './supabase';
 import type { ProviderHealth } from '../src/types/domain';
 
@@ -51,7 +54,10 @@ export interface CreateApiAppOptions {
   withdrawalsRouter?: Router;
   referralsRouter?: Router;
   adminOpsRouter?: Router;
+  pushRouter?: Router;
+  sendPushFn?: SendPushToUserFn;
   extraTestRouter?: (app: Express) => void;
+  realtimeBus?: RealtimeEventBus;
   checkHealth?: () => Promise<{ databaseConnected: boolean; authReachable: boolean }>;
 }
 
@@ -144,7 +150,14 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
     })
   );
 
-  app.use('/api/auth', options?.authRouter ?? createAuthRouter(options?.authRouterOptions));
+  const mountedAuth =
+    options?.authRouter ??
+    createAuthRouter(
+      options?.sendPushFn && !options?.authRouterOptions?.sendPushFn
+        ? { ...options?.authRouterOptions, sendPushFn: options.sendPushFn }
+        : options?.authRouterOptions
+    );
+  app.use('/api/auth', mountedAuth);
   app.use('/api/markets', marketsRoutes);
   const mountedSecurity = options?.authMiddleware
     ? createSecurityRouter({ authMiddleware: options.authMiddleware })
@@ -153,55 +166,71 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
 
   const mountedPurchaseOrders =
     options?.purchaseOrdersRouter ??
-    (options?.pool || options?.authMiddleware
+    (options?.pool || options?.authMiddleware || options?.sendPushFn
       ? createPurchaseOrdersRouter({
           pool: options.pool,
           authMiddleware: options.authMiddleware,
           preferDbPrice: options.preferDbPrice,
+          sendPushFn: options.sendPushFn,
         })
       : purchaseOrdersRoutes);
   const mountedDeposits =
     options?.depositsRouter ??
-    (options?.pool || options?.authMiddleware
+    (options?.pool || options?.authMiddleware || options?.realtimeBus || options?.sendPushFn
       ? createDepositsRouter({
           pool: options.pool,
           authMiddleware: options.authMiddleware,
+          realtimeBus: options.realtimeBus,
+          sendPushFn: options.sendPushFn,
         })
       : depositsRoutes);
   const mountedTrading =
     options?.tradingRouter ??
-    (options?.pool || options?.authMiddleware || options?.preferDbPrice !== undefined
+    (options?.pool || options?.authMiddleware || options?.preferDbPrice !== undefined || options?.sendPushFn
       ? createTradingRouter({
           pool: options.pool,
           authMiddleware: options.authMiddleware,
           preferDbPrice: options.preferDbPrice,
+          sendPushFn: options.sendPushFn,
         })
       : tradingRoutes);
   const mountedWithdrawals =
     options?.withdrawalsRouter ??
-    (options?.pool || options?.authMiddleware || options?.preferDbPrice !== undefined
+    (options?.pool || options?.authMiddleware || options?.preferDbPrice !== undefined || options?.sendPushFn
       ? createWithdrawalsRouter({
           pool: options.pool,
           authMiddleware: options.authMiddleware,
           preferDbPrice: options.preferDbPrice,
+          sendPushFn: options.sendPushFn,
         })
       : withdrawalsRoutes);
   const mountedReferrals =
     options?.referralsRouter ??
-    (options?.pool || options?.authMiddleware
+    (options?.pool || options?.authMiddleware || options?.sendPushFn
       ? createReferralsRouter({
           pool: options.pool,
           authMiddleware: options.authMiddleware,
+          sendPushFn: options.sendPushFn,
         })
       : referralsRoutes);
   const mountedAdminOps =
     options?.adminOpsRouter ??
-    (options?.pool || options?.authMiddleware
+    (options?.pool || options?.authMiddleware || options?.sendPushFn
       ? createAdminOpsRouter({
           pool: options.pool,
           authMiddleware: options.authMiddleware,
+          sendPushFn: options.sendPushFn,
         })
       : adminOpsRoutes);
+
+  const mountedPush =
+    options?.pushRouter ??
+    (options?.pool || options?.authMiddleware
+      ? createPushRouter({
+          pool: options.pool,
+          authMiddleware: options.authMiddleware,
+        })
+      : pushRoutes);
 
   app.use('/api', mountedPurchaseOrders);
   app.use('/api', mountedDeposits);
@@ -209,6 +238,7 @@ export function createApiApp(options?: CreateApiAppOptions): Express {
   app.use('/api', mountedWithdrawals);
   app.use('/api', mountedReferrals);
   app.use('/api', mountedAdminOps);
+  app.use('/api', mountedPush);
 
   app.get(
     '/api/providers/health',

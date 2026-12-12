@@ -375,3 +375,85 @@ test('assigned BTC deposit state displays Your Personal Deposit Address, hides r
   });
   assert.equal(copiedTexts[copiedTexts.length - 1], '987654321');
 });
+
+test('pending deposit address request renders Pending status, disables duplicate submission, and transitions live when assigned', async () => {
+  await act(async () => {
+    root!.render(
+      React.createElement(
+        WalletDepositTab,
+        makeProps({
+          initialAsset: 'BTC',
+          depositAddresses: [],
+          depositAddressRequests: [
+            {
+              id: 'req-btc-1',
+              userId: 'user-1',
+              assetSymbol: 'BTC',
+              networkCode: 'BTC',
+              status: 'PENDING',
+              assignedAddressId: null,
+              fulfilledBy: null,
+              fulfilledAt: null,
+              createdAt: '2026-12-12T01:00:00Z',
+              updatedAt: '2026-12-12T01:00:00Z',
+            },
+          ],
+        })
+      )
+    );
+  });
+
+  const pendingStatus = container.querySelector('[data-testid="deposit-address-request-status"]');
+  assert.equal(pendingStatus?.textContent?.trim(), 'Pending');
+  assert.ok(
+    container.textContent?.includes(
+      'Your deposit address request has been sent. We’ll notify you when your address is ready.'
+    )
+  );
+  const pendingBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('Request Pending')
+  ) as HTMLButtonElement;
+  assert.ok(pendingBtn);
+  assert.equal(pendingBtn.disabled, true);
+
+  // Simulate real-time arrival of assigned BTC deposit address (no reload)
+  await act(async () => {
+    root!.render(
+      React.createElement(
+        WalletDepositTab,
+        makeProps({
+          initialAsset: 'BTC',
+          depositAddresses: [TEST_ADDRESSES[0]],
+          depositAddressRequests: [
+            {
+              id: 'req-btc-1',
+              userId: 'user-1',
+              assetSymbol: 'BTC',
+              networkCode: 'BTC',
+              status: 'FULFILLED',
+              assignedAddressId: TEST_ADDRESSES[0].id,
+              fulfilledBy: 'admin-1',
+              fulfilledAt: '2026-12-12T01:05:00Z',
+              createdAt: '2026-12-12T01:00:00Z',
+              updatedAt: '2026-12-12T01:05:00Z',
+            },
+          ],
+        })
+      )
+    );
+  });
+
+  assert.ok(container.textContent?.includes('Your Personal Deposit Address'));
+  assert.ok(container.textContent?.includes('bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh'));
+  assert.ok(container.textContent?.includes('Submit Deposit Details'));
+  assert.equal(container.textContent?.includes('Request Pending'), false);
+
+  // Scoped strictly by asset + network: switching to USDT ERC-20 does not show BTC address
+  const assetSelect = container.querySelector('#dep-asset') as HTMLSelectElement;
+  await act(async () => {
+    setSelectValue(assetSelect, 'USDT');
+  });
+  assert.equal(container.textContent?.includes('bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh'), false);
+  assert.ok(container.textContent?.includes('Request My Deposit Address'));
+});
+

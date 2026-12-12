@@ -283,6 +283,8 @@ test('Phase 1 (006): passes structural SQL validation, ordering after 005, and s
     '013_phase1_financial_controls.sql',
     '014_payment_idempotency_controls.sql',
     '015_automatic_withdrawals.sql',
+    '016_deposit_address_requests.sql',
+    '017_push_subscriptions.sql',
   ]);
 
   for (const fn of [
@@ -772,4 +774,42 @@ test('Migration 015 (automatic withdrawals): adds withdrawal_debit to inventory_
   assert.match(m015, /'trade_debit'/);
   assert.match(m015, /ADD CONSTRAINT inventory_movements_movement_type_check/i);
   assert.doesNotMatch(m015, /\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i);
+});
+
+test('Migration 016 (deposit address requests): enforces single pending request uniqueness, RLS, and least-privilege grants', async () => {
+  const m016 = await readMigration('016_deposit_address_requests.sql');
+  assert.ok(m016.trim().length > 0, '016_deposit_address_requests.sql must not be empty');
+  checkBalancedDelimiters(m016);
+
+  assert.match(m016, /CREATE TABLE IF NOT EXISTS public\.deposit_address_requests/i);
+  assert.match(m016, /CHECK\s*\(\s*status IN \('PENDING', 'FULFILLED', 'CANCELLED'\)\s*\)/i);
+  assert.match(
+    m016,
+    /CREATE UNIQUE INDEX IF NOT EXISTS uq_deposit_address_requests_pending\s+ON public\.deposit_address_requests\s*\(user_id,\s*asset_symbol,\s*network_code\)\s+WHERE status = 'PENDING';/i
+  );
+  assert.match(m016, /REVOKE ALL ON TABLE public\.deposit_address_requests FROM PUBLIC, anon, authenticated;/i);
+  assert.match(m016, /GRANT SELECT ON TABLE public\.deposit_address_requests TO authenticated;/i);
+  assert.match(m016, /ALTER TABLE public\.deposit_address_requests ENABLE ROW LEVEL SECURITY;/i);
+  assert.match(m016, /CREATE POLICY deposit_address_requests_select_own ON public\.deposit_address_requests/i);
+  assert.doesNotMatch(m016, /GRANT\s+(?:ALL|INSERT|UPDATE|DELETE)\b/i);
+});
+
+test('Migration 017 (push subscriptions): enforces unique endpoint, CASCADE delete, RLS, and zero client grants', async () => {
+  const m017 = await readMigration('017_push_subscriptions.sql');
+  assert.ok(m017.trim().length > 0, '017_push_subscriptions.sql must not be empty');
+  checkBalancedDelimiters(m017);
+
+  assert.match(m017, /CREATE TABLE IF NOT EXISTS public\.push_subscriptions/i);
+  assert.match(
+    m017,
+    /user_id UUID NOT NULL REFERENCES public\.profiles\(id\) ON DELETE CASCADE/i
+  );
+  assert.match(m017, /endpoint TEXT NOT NULL UNIQUE/i);
+  assert.match(m017, /CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user_id/i);
+  assert.match(m017, /ALTER TABLE public\.push_subscriptions ENABLE ROW LEVEL SECURITY;/i);
+  assert.match(
+    m017,
+    /REVOKE ALL ON TABLE public\.push_subscriptions FROM PUBLIC, anon, authenticated;/i
+  );
+  assert.doesNotMatch(m017, /GRANT\s+(?:ALL|SELECT|INSERT|UPDATE|DELETE)\b/i);
 });

@@ -372,3 +372,104 @@ test('defensive useEffect resets addrNetworkCode when networks configuration cha
   assert.equal(submittedPayloads[0].assetSymbol, 'USDT');
   assert.equal(submittedPayloads[0].networkCode, 'ERC-20');
 });
+
+test('Admin Address Requests section shows customer details, pending banner, and pre-fills assignment form cleanly', async () => {
+  const submittedPayloads: AssignPayload[] = [];
+  const props = makeProps({
+    depositAddressRequests: [
+      {
+        id: 'dar-1',
+        userId: 'user-1',
+        customerEmail: 'customer@example.com',
+        customerFullName: 'Test Customer',
+        customerPublicUserId: '100001',
+        assetSymbol: 'BTC',
+        networkCode: 'BTC',
+        status: 'PENDING',
+        assignedAddressId: null,
+        fulfilledBy: null,
+        fulfilledAt: null,
+        createdAt: '2026-12-12T01:00:00Z',
+        updatedAt: '2026-12-12T01:00:00Z',
+      },
+      {
+        id: 'dar-2',
+        userId: 'user-1',
+        customerEmail: 'customer@example.com',
+        customerFullName: 'Test Customer',
+        customerPublicUserId: '100001',
+        assetSymbol: 'USDT',
+        networkCode: 'TRC-20',
+        status: 'FULFILLED',
+        assignedAddressId: 'addr-1',
+        fulfilledBy: 'admin-1',
+        fulfilledAt: '2026-12-11T12:00:00Z',
+        createdAt: '2026-12-11T11:00:00Z',
+        updatedAt: '2026-12-11T12:00:00Z',
+      },
+    ],
+    assignDepositAddress: async (payload) => {
+      submittedPayloads.push(payload);
+      return { ok: true, message: 'Deposit address assigned.' };
+    },
+  });
+
+  await act(async () => {
+    root!.render(React.createElement(AdminDepositsWorkspace, props));
+  });
+
+  // Pending banner visible on default queue tab and opens addresses tab on click
+  const banner = container.querySelector('[data-testid="pending-address-requests-banner"]');
+  assert.ok(banner);
+  assert.ok(banner.textContent?.includes('1 pending deposit address request'));
+  const reviewBtn = Array.from(banner.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('Review Address Requests')
+  ) as HTMLButtonElement;
+  assert.ok(reviewBtn);
+  await act(async () => {
+    reviewBtn.click();
+  });
+
+  const requestsSection = container.querySelector('[data-testid="admin-address-requests"]');
+  assert.ok(requestsSection);
+  assert.ok(requestsSection.textContent?.includes('Test Customer'));
+  assert.ok(requestsSection.textContent?.includes('customer@example.com'));
+  assert.ok(requestsSection.textContent?.includes('BTC'));
+  assert.ok(requestsSection.textContent?.includes('PENDING'));
+  assert.ok(requestsSection.textContent?.includes('FULFILLED'));
+
+  const assignPrefillBtn = Array.from(requestsSection.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('Assign Address')
+  ) as HTMLButtonElement;
+  assert.ok(assignPrefillBtn);
+  await act(async () => {
+    assignPrefillBtn.click();
+  });
+
+  const customerSelect = container.querySelector('#admin-cust') as HTMLSelectElement;
+  const assetSelect = container.querySelector('#admin-ast') as HTMLSelectElement;
+  const networkSelect = container.querySelector('#admin-net') as HTMLSelectElement;
+  const addressInput = container.querySelector('#admin-addr') as HTMLInputElement;
+  const assignForm = addressInput.closest('form') as HTMLFormElement;
+
+  assert.equal(customerSelect.value, 'user-1');
+  assert.equal(assetSelect.value, 'BTC');
+  assert.equal(networkSelect.value, 'BTC');
+
+  await act(async () => {
+    setInputValue(addressInput, 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh');
+  });
+  await act(async () => {
+    assignForm.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  });
+
+  assert.equal(submittedPayloads.length, 1);
+  assert.deepEqual(submittedPayloads[0], {
+    userId: 'user-1',
+    assetSymbol: 'BTC',
+    networkCode: 'BTC',
+    address: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+    memoOrTag: '',
+  });
+});
+

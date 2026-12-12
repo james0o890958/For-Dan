@@ -23,6 +23,7 @@ import { useAppState, type ActionResult } from '../../context/AppStateContext';
 import type {
   AccountStatus,
   DepositAddress,
+  DepositAddressRequest,
   DepositRecord,
   NetworkConfig,
 } from '../../types/domain';
@@ -35,6 +36,7 @@ export interface WalletDepositTabProps {
   accountStatus: AccountStatus;
   networks: NetworkConfig[];
   depositAddresses: DepositAddress[];
+  depositAddressRequests?: DepositAddressRequest[];
   deposits: DepositRecord[];
   initialAsset?: string;
   requestDepositAddress: (payload: {
@@ -53,6 +55,7 @@ export const WalletDepositTab: React.FC<WalletDepositTabProps> = ({
   accountStatus,
   networks,
   depositAddresses,
+  depositAddressRequests = [],
   deposits,
   initialAsset,
   requestDepositAddress,
@@ -123,6 +126,15 @@ export const WalletDepositTab: React.FC<WalletDepositTabProps> = ({
   const assignedDepositAddress = depositAddresses.find(
     (d) => d.assetSymbol === depAsset && d.networkCode === depNetworkCode
   );
+  const matchingRequests = useMemo(
+    () =>
+      depositAddressRequests
+        .filter((r) => r.assetSymbol === depAsset && r.networkCode === depNetworkCode)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    [depositAddressRequests, depAsset, depNetworkCode]
+  );
+  const pendingAddressRequest = matchingRequests.find((r) => r.status === 'PENDING') ?? null;
+  const latestAddressRequest = matchingRequests[0] ?? null;
   const guidance = getDepositNetworkGuidance(activeDepNetwork, depAsset, depNetworkCode);
 
   const handleCopyValue = async (text: string, field: 'address' | 'memo') => {
@@ -480,30 +492,64 @@ export const WalletDepositTab: React.FC<WalletDepositTabProps> = ({
           </div>
         ) : (
           <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#E2E4E9] dark:border-[#22242A] p-5 space-y-3">
-            <h3 className="text-sm font-semibold text-[#111214] dark:text-white">
-              Personal Deposit Address Required
-            </h3>
-            <p className="text-xs text-[#686D76] dark:text-[#7E828A] leading-relaxed">
-              You need an assigned personal deposit address before sending {depAsset} on{' '}
-              {guidance.networkLabel}. Request your deposit address below, or contact support if it
-              has not been assigned to your account yet.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#111214] dark:text-white">
+                Personal Deposit Address Required
+              </h3>
+              {pendingAddressRequest ? (
+                <span
+                  data-testid="deposit-address-request-status"
+                  className="px-2.5 py-0.5 rounded bg-[#D97706]/15 text-[#D97706] text-[11px] font-semibold uppercase tracking-wide"
+                >
+                  Pending
+                </span>
+              ) : latestAddressRequest?.status === 'CANCELLED' ? (
+                <span
+                  data-testid="deposit-address-request-status"
+                  className="px-2.5 py-0.5 rounded bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8] text-[11px] font-semibold uppercase tracking-wide"
+                >
+                  Cancelled
+                </span>
+              ) : null}
+            </div>
+            {pendingAddressRequest ? (
+              <div className="space-y-2">
+                <p role="status" className="text-xs font-medium text-[#10C478]">
+                  Your deposit address request has been sent. We’ll notify you when your address is ready.
+                </p>
+                <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                  Asset &amp; Network: <strong className="text-[#111214] dark:text-white">{depAsset} · {guidance.networkLabel}</strong> · Requested{' '}
+                  {new Date(pendingAddressRequest.createdAt).toLocaleString()}
+                </p>
+              </div>
+            ) : (
+              <p className="text-xs text-[#686D76] dark:text-[#7E828A] leading-relaxed">
+                You need an assigned personal deposit address before sending {depAsset} on{' '}
+                {guidance.networkLabel}. Request your deposit address below, or contact support if it
+                has not been assigned to your account yet.
+              </p>
+            )}
             <button
               type="button"
               disabled={
                 depLoading ||
+                Boolean(pendingAddressRequest) ||
                 accountStatus !== 'active' ||
                 !activeDepNetwork?.isDepositEnabled
               }
               onClick={handleRequestDepositAddress}
               className="px-6 h-11 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0] disabled:opacity-45 disabled:cursor-not-allowed"
             >
-              {depLoading ? 'Requesting...' : 'Request My Deposit Address'}
+              {depLoading
+                ? 'Requesting...'
+                : pendingAddressRequest
+                  ? 'Request Pending'
+                  : 'Request My Deposit Address'}
             </button>
           </div>
         )}
 
-        {depFeedback && (
+        {!assignedDepositAddress && depFeedback && (!pendingAddressRequest || !depFeedback.ok) && (
           <p
             role="status"
             className={`text-xs font-medium ${
@@ -586,6 +632,7 @@ export const WalletPage: React.FC<{
     currentProfile,
     currentUserBalances,
     currentUserDepositAddresses,
+    currentUserDepositAddressRequests,
     currentUserDeposits,
     currentUserWithdrawals,
     networks,
@@ -1053,6 +1100,7 @@ export const WalletPage: React.FC<{
             accountStatus={currentProfile.accountStatus}
             networks={networks}
             depositAddresses={currentUserDepositAddresses}
+            depositAddressRequests={currentUserDepositAddressRequests}
             deposits={currentUserDeposits}
             initialAsset={urlAsset}
             requestDepositAddress={requestDepositAddress}

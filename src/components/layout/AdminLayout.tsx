@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import {
   Activity,
   ArrowLeftRight,
   ArrowUpRight,
   Bell,
+  CheckCheck,
   Coins,
   FileCheck2,
   Gift,
@@ -51,11 +52,48 @@ export const AdminLayout: React.FC<{
   title: string;
   children: React.ReactNode;
 }> = ({ title, children }) => {
-  const { theme, toggleTheme, currentProfile, currentRole, isAdmin, logout } = useAppState();
+  const {
+    theme,
+    toggleTheme,
+    currentProfile,
+    currentRole,
+    isAdmin,
+    logout,
+    currentUserNotifications,
+    unreadNotificationsCount,
+    markNotificationRead,
+    markAllNotificationsRead,
+  } = useAppState();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const notifContainerRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const hostMode = getCurrentFrontendHostMode();
   const { mainOrigin } = getFrontendHostConfig();
+  const recentNotifications = currentUserNotifications.slice(0, 6);
+
+  useEffect(() => {
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        notifOpen &&
+        notifContainerRef.current &&
+        !notifContainerRef.current.contains(e.target as Node)
+      ) {
+        setNotifOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [notifOpen]);
 
   if (!currentProfile || !isAdmin) {
     return (
@@ -250,6 +288,103 @@ export const AdminLayout: React.FC<{
             <span className="hidden sm:inline-block text-xs text-[#686D76] dark:text-[#7E828A] whitespace-nowrap">
               {currentProfile.fullName} · {exchangeService.getRoleLabel(currentRole)}
             </span>
+
+            <div ref={notifContainerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((prev) => !prev)}
+                aria-label="Open admin notifications"
+                aria-expanded={notifOpen}
+                className="relative p-2 rounded-full hover:bg-[#E8EAEE] dark:hover:bg-[#242528] min-h-[40px] min-w-[40px] flex items-center justify-center"
+              >
+                <Bell className="w-5 h-5" />
+                {unreadNotificationsCount > 0 && (
+                  <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded bg-[#F0525E] text-white text-[10px] font-mono-num font-bold flex items-center justify-center">
+                    {unreadNotificationsCount}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Admin notifications"
+                  className="absolute right-0 mt-1.5 w-80 sm:w-96 rounded-xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#2A2C34] shadow-xl z-50 overflow-hidden"
+                >
+                  <div className="px-4 py-3 border-b border-[#E2E4E9] dark:border-[#22242A] flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">Admin Notifications</span>
+                    {unreadNotificationsCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void markAllNotificationsRead();
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#004AE2] dark:text-[#60A5FA] hover:underline"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5" />
+                        <span>Mark all read</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-72 overflow-y-auto divide-y divide-[#E2E4E9] dark:divide-[#1E2026]">
+                    {recentNotifications.length === 0 ? (
+                      <div className="p-4 text-xs text-[#686D76] dark:text-[#7E828A]">
+                        No notifications recorded yet.
+                      </div>
+                    ) : (
+                      recentNotifications.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            void markNotificationRead(item.id);
+                            setNotifOpen(false);
+                            navigate(
+                              item.category === 'Deposit'
+                                ? '/admin/deposits'
+                                : '/admin/notifications'
+                            );
+                          }}
+                          className="w-full text-left px-4 py-3 hover:bg-[#F4F5F7] dark:hover:bg-[#1A1C21] transition-colors"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-[#004AE2] dark:text-[#60A5FA]">
+                              {item.category}
+                            </span>
+                            <span className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                              {item.isRead ? 'Read' : 'Unread'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-xs font-semibold truncate">{item.title}</p>
+                          <p className="mt-0.5 text-[11px] text-[#686D76] dark:text-[#7E828A] line-clamp-2">
+                            {item.message}
+                          </p>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="px-4 py-2.5 bg-[#F4F5F7] dark:bg-[#101114] border-t border-[#E2E4E9] dark:border-[#22242A] flex items-center justify-between text-xs">
+                    <Link
+                      to="/admin/deposits"
+                      onClick={() => setNotifOpen(false)}
+                      className="font-medium text-[#004AE2] dark:text-[#60A5FA] hover:underline"
+                    >
+                      Open deposit verification
+                    </Link>
+                    <Link
+                      to="/admin/notifications"
+                      onClick={() => setNotifOpen(false)}
+                      className="font-medium text-[#686D76] dark:text-[#9CA0A8] hover:underline"
+                    >
+                      Campaigns
+                    </Link>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={toggleTheme}

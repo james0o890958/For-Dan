@@ -6,6 +6,7 @@ import { withTransaction } from '../db';
 import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
+import { dispatchPushPostCommit, type SendPushToUserFn } from '../services/pushService';
 import {
   addScaled,
   parseToScaled,
@@ -28,6 +29,7 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 export interface ReferralsRouterOptions {
   pool?: Pool;
   authMiddleware?: RequestHandler;
+  sendPushFn?: SendPushToUserFn;
 }
 
 const toIso = (val: unknown): string => {
@@ -83,6 +85,7 @@ export async function processRegistrationReferral(
   referralId: string;
   status: ReferralStatus;
   rewardStatus: ReferralRewardStatus;
+  inviterNotification: 'credited' | 'held_review' | null;
 }> {
   const { inviterUserId, inviteeUserId, referralCodeUsed, registrationIp } = params;
   if (inviterUserId === inviteeUserId) {
@@ -304,7 +307,14 @@ export async function processRegistrationReferral(
     ]
   );
 
-  return { referralId, status, rewardStatus };
+  const inviterNotification: 'credited' | 'held_review' | null =
+    rewardStatus === 'CREDITED' && rewardScaled > 0n
+      ? 'credited'
+      : rewardStatus === 'HELD_REVIEW'
+        ? 'held_review'
+        : null;
+
+  return { referralId, status, rewardStatus, inviterNotification };
 }
 
 function resolvePublicOrigin(req: Request): string {
@@ -929,6 +939,7 @@ export function createReferralsRouter(options?: ReferralsRouterOptions): Router 
         return {
           status: 200,
           message: 'Referral reward approved and credited.',
+          inviterUserId: referral.inviter_user_id,
           responseBody: { ok: true, message: 'Referral reward approved and credited.' },
         } as const;
           },
@@ -952,6 +963,17 @@ export function createReferralsRouter(options?: ReferralsRouterOptions): Router 
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
+      }
+      if ('inviterUserId' in outcome && outcome.inviterUserId) {
+        dispatchPushPostCommit(
+          outcome.inviterUserId,
+          {
+            title: 'Referral Reward Released',
+            body: 'Your referral reward has been credited to your account.',
+            url: '/referrals',
+          },
+          options?.sendPushFn
+        );
       }
       res.json({ ok: true, message: outcome.message });
     })

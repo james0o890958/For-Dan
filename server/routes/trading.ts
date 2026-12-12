@@ -5,6 +5,7 @@ import { withTransaction } from '../db';
 import { requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
+import { dispatchPushPostCommit, type SendPushToUserFn } from '../services/pushService';
 import {
   getAssetUsdtLivePrice,
   getVerifiedLivePrice,
@@ -50,6 +51,7 @@ export interface TradingRouterOptions {
   preferDbPrice?: boolean;
   getLivePriceFn?: LivePairPriceFn;
   getAssetUsdtPriceFn?: LiveAssetUsdtPriceFn;
+  sendPushFn?: SendPushToUserFn;
 }
 
 const toIso = (val: unknown): string => {
@@ -1853,6 +1855,22 @@ export function createTradingRouter(options?: TradingRouterOptions): Router {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
+        dispatchPushPostCommit(
+          actor.userId,
+          outcome.data.kind === 'spot'
+            ? {
+                title: 'Order Executed',
+                body: 'Your trade order was executed.',
+                url: '/trade',
+              }
+            : {
+                title: 'Conversion Completed',
+                body: 'Your asset conversion was completed.',
+                url: '/trade',
+              },
+          options?.sendPushFn
+        );
+
         res.status(outcome.status).json({ ok: true, data: outcome.data });
       } catch (err) {
         const mapped = classifyPgError(err);

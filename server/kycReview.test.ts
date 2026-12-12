@@ -425,6 +425,9 @@ function createSchemaStrictKycTestPool() {
     if (/FROM public\.deposit_addresses/i.test(sql)) {
       return makeResult([]);
     }
+    if (/FROM public\.deposit_address_requests/i.test(sql)) {
+      return makeResult([]);
+    }
     if (/FROM public\.assets/i.test(sql)) {
       return makeResult([]);
     }

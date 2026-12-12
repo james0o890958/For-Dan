@@ -41,6 +41,7 @@ import {
   INITIAL_PROVIDER_HEALTH,
   unconfiguredCustodyProvider,
 } from '../services/providerAdapters';
+import { unsubscribePushBestEffortOnLogout } from '../utils/webPushClient';
 import type {
   AccountStatus,
   AdminAuditLog,
@@ -50,6 +51,7 @@ import type {
   CompanyInventoryItem,
   ConversionRecord,
   DepositAddress,
+  DepositAddressRequest,
   DepositRecord,
   KycSubmission,
   LedgerEntry,
@@ -180,6 +182,7 @@ interface AppStateContextValue {
   reconciliationRuns: ReconciliationRun[];
   walletBalances: WalletBalance[];
   depositAddresses: DepositAddress[];
+  depositAddressRequests: DepositAddressRequest[];
   deposits: DepositRecord[];
   withdrawals: WithdrawalRequest[];
   kycSubmissions: KycSubmission[];
@@ -204,6 +207,7 @@ interface AppStateContextValue {
   currentUserBalances: WalletBalance[];
   currentUserKyc: KycSubmission | null;
   currentUserDepositAddresses: DepositAddress[];
+  currentUserDepositAddressRequests: DepositAddressRequest[];
   currentUserDeposits: DepositRecord[];
   currentUserWithdrawals: WithdrawalRequest[];
   currentUserOrders: SpotOrder[];
@@ -451,6 +455,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
   const [walletBalances, setWalletBalances] = useState<WalletBalance[]>(INITIAL_WALLET_BALANCES);
   const [depositAddresses, setDepositAddresses] = useState<DepositAddress[]>(INITIAL_DEPOSIT_ADDRESSES);
+  const [depositAddressRequests, setDepositAddressRequests] = useState<DepositAddressRequest[]>([]);
   const [deposits, setDeposits] = useState<DepositRecord[]>(INITIAL_DEPOSITS);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>(INITIAL_WITHDRAWALS);
   const [kycSubmissions, setKycSubmissions] = useState<KycSubmission[]>(INITIAL_KYC_SUBMISSIONS);
@@ -604,6 +609,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ledgerRes,
           depositsRes,
           depAddrRes,
+          depAddrReqRes,
           recAddrRes,
           ordersRes,
           kycRes,
@@ -618,6 +624,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           exchangeApi.fetchAdminLedger(),
           exchangeApi.fetchAdminDeposits(),
           exchangeApi.fetchAdminDepositAddresses(),
+          exchangeApi.fetchAdminDepositAddressRequests(),
           exchangeApi.fetchAdminReceivingAddresses(),
           exchangeApi.fetchAdminPurchaseOrders(),
           exchangeApi.fetchAdminKyc(),
@@ -650,6 +657,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
         if (depAddrRes.ok && depAddrRes.data) {
           setDepositAddresses(depAddrRes.data);
+        }
+        if (depAddrReqRes.ok && depAddrReqRes.data) {
+          setDepositAddressRequests(depAddrReqRes.data);
         }
         if (recAddrRes.ok && recAddrRes.data) {
           setReceivingAddresses(recAddrRes.data);
@@ -693,6 +703,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ledgerRes,
           depositsRes,
           depAddrRes,
+          depAddrReqRes,
           recAddrRes,
           ordersRes,
           kycRes,
@@ -746,6 +757,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]);
           setWalletBalances(d.balances);
           setDepositAddresses(d.depositAddresses);
+          if (Array.isArray(d.depositAddressRequests)) {
+            setDepositAddressRequests(d.depositAddressRequests);
+          }
           if (d.assets.length > 0) setAssets(d.assets);
           if (d.networks.length > 0) setNetworks(d.networks);
           if (d.tradingPairs.length > 0) setTradingPairs(d.tradingPairs);
@@ -826,6 +840,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     ]);
     setWalletBalances(Array.isArray(snapshot.balances) ? snapshot.balances : []);
     setDepositAddresses([]);
+    setDepositAddressRequests([]);
     setDeposits([]);
     setWithdrawals([]);
     setKycSubmissions([]);
@@ -846,6 +861,9 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setCurrentUserId(snapshot.profile.id);
     setLanguageState(snapshot.profile.preferredLanguage);
   };
+
+  const refreshAccountDataRef = useRef(refreshAccountData);
+  refreshAccountDataRef.current = refreshAccountData;
 
   useEffect(() => {
     if (!backendMode || !currentUserId) return;
@@ -868,6 +886,119 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       window.removeEventListener('focus', onVisibleOrFocus);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendMode, currentUserId, currentRole]);
+
+  useEffect(() => {
+    if (
+      !backendMode ||
+      !currentUserId ||
+      typeof window === 'undefined' ||
+      typeof EventSource === 'undefined'
+    ) {
+      return;
+    }
+
+    const es = new EventSource('/api/events/stream', { withCredentials: true });
+
+    const onAddressRequestCreated = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as { request?: DepositAddressRequest };
+        const reqItem = payload?.request;
+        if (!reqItem || typeof reqItem.id !== 'string') return;
+        if (reqItem.userId !== currentUserId && currentRole === 'customer') return;
+        setDepositAddressRequests((prev) => [
+          reqItem,
+          ...prev.filter((r) => r.id !== reqItem.id),
+        ]);
+        void refreshAccountDataRef.current();
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    };
+
+    const onAddressAssigned = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as {
+          depositAddress?: DepositAddress;
+          fulfilledRequest?: DepositAddressRequest | null;
+          notification?: NotificationItem | null;
+        };
+        const addr = payload?.depositAddress;
+        const fulfilled = payload?.fulfilledRequest;
+        const notif = payload?.notification;
+
+        if (addr && (addr.userId === currentUserId || currentRole !== 'customer')) {
+          setDepositAddresses((prev) => [
+            addr,
+            ...prev.filter(
+              (d) =>
+                !(
+                  d.userId === addr.userId &&
+                  d.assetSymbol === addr.assetSymbol &&
+                  d.networkCode === addr.networkCode
+                )
+            ),
+          ]);
+        }
+
+        if (fulfilled && typeof fulfilled.id === 'string') {
+          setDepositAddressRequests((prev) => [
+            fulfilled,
+            ...prev.filter((r) => r.id !== fulfilled.id),
+          ]);
+        } else if (addr) {
+          setDepositAddressRequests((prev) =>
+            prev.map((r) =>
+              r.userId === addr.userId &&
+              r.assetSymbol === addr.assetSymbol &&
+              r.networkCode === addr.networkCode &&
+              r.status === 'PENDING'
+                ? {
+                    ...r,
+                    status: 'FULFILLED',
+                    assignedAddressId: addr.id,
+                    fulfilledAt: addr.createdAt || new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  }
+                : r
+            )
+          );
+        }
+
+        if (notif && notif.userId === currentUserId) {
+          setNotifications((prev) => [notif, ...prev.filter((n) => n.id !== notif.id)]);
+        }
+
+        void refreshAccountDataRef.current();
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    };
+
+    const onNotificationCreated = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as { notification?: NotificationItem };
+        const notif = payload?.notification;
+        if (!notif || notif.userId !== currentUserId) return;
+        setNotifications((prev) => [notif, ...prev.filter((n) => n.id !== notif.id)]);
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    };
+
+    es.addEventListener('deposit_address_request.created', onAddressRequestCreated as EventListener);
+    es.addEventListener('deposit_address.assigned', onAddressAssigned as EventListener);
+    es.addEventListener('notification.created', onNotificationCreated as EventListener);
+
+    return () => {
+      es.removeEventListener(
+        'deposit_address_request.created',
+        onAddressRequestCreated as EventListener
+      );
+      es.removeEventListener('deposit_address.assigned', onAddressAssigned as EventListener);
+      es.removeEventListener('notification.created', onNotificationCreated as EventListener);
+      es.close();
+    };
   }, [backendMode, currentUserId, currentRole]);
 
   useEffect(() => {
@@ -1213,6 +1344,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const logout = async (): Promise<void> => {
+    await unsubscribePushBestEffortOnLogout();
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -1232,6 +1364,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setTradingPairs(INITIAL_TRADING_PAIRS);
     setWalletBalances(INITIAL_WALLET_BALANCES);
     setDepositAddresses(INITIAL_DEPOSIT_ADDRESSES);
+    setDepositAddressRequests([]);
     setDeposits(INITIAL_DEPOSITS);
     setWithdrawals(INITIAL_WITHDRAWALS);
     setKycSubmissions(INITIAL_KYC_SUBMISSIONS);
@@ -1391,6 +1524,14 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const currentUserDepositAddresses = useMemo(
     () => depositAddresses.filter((d) => d.userId === currentUserId),
     [depositAddresses, currentUserId]
+  );
+
+  const currentUserDepositAddressRequests = useMemo(
+    () =>
+      depositAddressRequests
+        .filter((r) => r.userId === currentUserId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    [depositAddressRequests, currentUserId]
   );
 
   const currentUserDeposits = useMemo(
@@ -1643,30 +1784,113 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             : 'Account is suspended. Deposits are disabled.',
       };
     }
+
+    const cleanedAsset = payload.assetSymbol.trim().toUpperCase();
+    const cleanedNet = payload.networkCode.trim().toUpperCase();
+    if (!cleanedAsset || !cleanedNet) {
+      return { ok: false, message: 'Select an asset and network first.' };
+    }
+
     const existing = depositAddresses.find(
       (d) =>
         d.userId === currentProfile.id &&
-        d.assetSymbol === payload.assetSymbol &&
-        d.networkCode === payload.networkCode
+        d.assetSymbol.toUpperCase() === cleanedAsset &&
+        d.networkCode.toUpperCase() === cleanedNet
     );
     if (existing) {
-      return { ok: true, message: 'Deposit address ready.' };
+      return { ok: true, message: 'Your personal deposit address is ready.' };
     }
 
-    if (backendMode) {
-      await refreshAccountData();
+    const existingPending = depositAddressRequests.find(
+      (r) =>
+        r.userId === currentProfile.id &&
+        r.assetSymbol.toUpperCase() === cleanedAsset &&
+        r.networkCode.toUpperCase() === cleanedNet &&
+        r.status === 'PENDING'
+    );
+    if (existingPending) {
       return {
         ok: false,
-        message: `No ${payload.assetSymbol} (${payload.networkCode}) custody deposit address is assigned to your account yet. An administrator must assign one before submitting a deposit.`,
+        code: 'DUPLICATE_REQUEST',
+        message: 'A deposit address request for this asset and network is already pending.',
       };
     }
 
-    const res = await unconfiguredCustodyProvider.getOrCreateDepositAddress({
+    if (backendMode) {
+      const apiRes = await exchangeApi.requestDepositAddress({
+        assetSymbol: cleanedAsset,
+        networkCode: cleanedNet,
+      });
+      if (!apiRes.ok || !apiRes.data) {
+        await refreshAccountData();
+        return { ok: false, code: apiRes.code, message: apiRes.message };
+      }
+      const created = apiRes.data;
+      setDepositAddressRequests((prev) => [
+        created,
+        ...prev.filter((r) => r.id !== created.id),
+      ]);
+      await refreshAccountData();
+      return {
+        ok: true,
+        message:
+          'Your deposit address request has been sent. We’ll notify you when your address is ready.',
+      };
+    }
+
+    const net = networks.find(
+      (n) =>
+        n.assetSymbol.toUpperCase() === cleanedAsset &&
+        n.code.toUpperCase() === cleanedNet
+    );
+    if (!net) {
+      return {
+        ok: false,
+        message: `Unsupported asset or network (${cleanedAsset} / ${cleanedNet}).`,
+      };
+    }
+    if (!net.isDepositEnabled) {
+      return {
+        ok: false,
+        message: `Deposits on ${net.code} are currently disabled.`,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const newRequest: DepositAddressRequest = {
+      id: exchangeService.generateId('dar'),
       userId: currentProfile.id,
-      assetSymbol: payload.assetSymbol,
-      networkCode: payload.networkCode,
-    });
-    return { ok: res.ok, message: res.message };
+      customerEmail: currentProfile.email,
+      customerFullName: currentProfile.fullName,
+      customerPublicUserId: currentProfile.publicUserId,
+      assetSymbol: net.assetSymbol,
+      networkCode: net.code,
+      status: 'PENDING',
+      assignedAddressId: null,
+      fulfilledBy: null,
+      fulfilledAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setDepositAddressRequests((prev) => [newRequest, ...prev]);
+
+    const adminUserIds = Array.from(
+      new Set(userRoles.filter((r) => r.role !== 'customer').map((r) => r.userId))
+    );
+    for (const adminId of adminUserIds) {
+      pushSystemNotification(
+        adminId,
+        `Deposit Address Request (${net.assetSymbol} · ${net.code})`,
+        `${currentProfile.fullName} (${currentProfile.email}) requested a ${net.assetSymbol} (${net.code}) deposit address.`,
+        'Deposit'
+      );
+    }
+
+    return {
+      ok: true,
+      message:
+        'Your deposit address request has been sent. We’ll notify you when your address is ready.',
+    };
   };
 
   const submitDeposit = async (payload: {
@@ -1817,6 +2041,24 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             )
         ),
       ]);
+      const now = new Date().toISOString();
+      setDepositAddressRequests((prev) =>
+        prev.map((r) =>
+          r.userId === saved.userId &&
+          r.assetSymbol === saved.assetSymbol &&
+          r.networkCode === saved.networkCode &&
+          r.status === 'PENDING'
+            ? {
+                ...r,
+                status: 'FULFILLED',
+                assignedAddressId: saved.id,
+                fulfilledBy: currentProfile.id,
+                fulfilledAt: now,
+                updatedAt: now,
+              }
+            : r
+        )
+      );
       await refreshAccountData();
       return {
         ok: true,
@@ -1854,6 +2096,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: false, message: `Destination tag/memo is required for ${net.code}.` };
       }
     }
+    const now = new Date().toISOString();
     const newAddr: DepositAddress = {
       id: `addr-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       userId: payload.userId,
@@ -1862,7 +2105,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       custodyVaultId: 'vault-manual-admin',
       address: trimmed,
       memoOrTag: payload.memoOrTag?.trim() || null,
-      createdAt: new Date().toISOString(),
+      createdAt: now,
     };
     setDepositAddresses((prev) => [
       newAddr,
@@ -1870,6 +2113,29 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         (d) => !(d.userId === payload.userId && d.assetSymbol === newAddr.assetSymbol && d.networkCode === newAddr.networkCode)
       ),
     ]);
+    setDepositAddressRequests((prev) =>
+      prev.map((r) =>
+        r.userId === payload.userId &&
+        r.assetSymbol === newAddr.assetSymbol &&
+        r.networkCode === newAddr.networkCode &&
+        r.status === 'PENDING'
+          ? {
+              ...r,
+              status: 'FULFILLED',
+              assignedAddressId: newAddr.id,
+              fulfilledBy: currentProfile.id,
+              fulfilledAt: now,
+              updatedAt: now,
+            }
+          : r
+      )
+    );
+    pushSystemNotification(
+      payload.userId,
+      `Your ${newAddr.assetSymbol} deposit address is ready.`,
+      `Your ${newAddr.assetSymbol} deposit address is ready. (${newAddr.assetSymbol} · ${newAddr.networkCode})`,
+      'Deposit'
+    );
     return { ok: true, message: `Successfully assigned ${newAddr.assetSymbol} (${newAddr.networkCode}) address to customer.` };
   };
 
@@ -3917,6 +4183,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     reconciliationRuns,
     walletBalances,
     depositAddresses,
+    depositAddressRequests,
     deposits,
     withdrawals,
     kycSubmissions,
@@ -3939,6 +4206,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     currentUserBalances,
     currentUserKyc,
     currentUserDepositAddresses,
+    currentUserDepositAddressRequests,
     currentUserDeposits,
     currentUserWithdrawals,
     currentUserOrders,

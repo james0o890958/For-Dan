@@ -22,6 +22,7 @@ import {
   sendTransactionalEmailBestEffort,
   type EmailTransportFn,
 } from '../services/emailService';
+import { dispatchPushPostCommit, type SendPushToUserFn } from '../services/pushService';
 import {
   addScaled,
   parseToScaled,
@@ -62,6 +63,7 @@ export interface AdminOpsRouterOptions {
   pool?: Pool;
   authMiddleware?: RequestHandler;
   sendEmailFn?: EmailTransportFn;
+  sendPushFn?: SendPushToUserFn;
   totpEncryptionKey?: string;
   verifyPasswordFn?: (email: string, password: string) => Promise<boolean>;
 }
@@ -592,6 +594,16 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         )
       );
 
+      dispatchPushPostCommit(
+        actor.userId,
+        {
+          title: '2FA Enabled',
+          body: 'Authenticator app protection is now enabled on your account.',
+          url: '/settings',
+        },
+        options?.sendPushFn
+      );
+
       res.json({
         ok: true,
         message: 'Authenticator app two-factor authentication enabled.',
@@ -748,6 +760,16 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         )
       );
 
+      dispatchPushPostCommit(
+        actor.userId,
+        {
+          title: '2FA Disabled',
+          body: 'Authenticator app protection was disabled on your account.',
+          url: '/settings',
+        },
+        options?.sendPushFn
+      );
+
       res.json({
         ok: true,
         message: 'Authenticator app two-factor authentication disabled.',
@@ -881,6 +903,16 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           },
           options?.sendEmailFn
         )
+      );
+
+      dispatchPushPostCommit(
+        actor.userId,
+        {
+          title: 'KYC Submitted',
+          body: 'Your identity verification submission is queued for review.',
+          url: '/kyc',
+        },
+        options?.sendPushFn
       );
 
       res.status(201).json({
@@ -2614,6 +2646,8 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
 
               return {
                 status: 201,
+                pushUserId: cleanedUserId,
+                pushDirection: direction,
                 responseBody: {
                   ok: true,
                   message: 'Ledger adjustment posted and audited.',
@@ -2641,6 +2675,20 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
+        }
+        if ('pushUserId' in outcome && outcome.pushUserId) {
+          dispatchPushPostCommit(
+            outcome.pushUserId,
+            {
+              title: 'Account Balance Updated',
+              body:
+                outcome.pushDirection === 'credit'
+                  ? 'A credit adjustment was posted to your account.'
+                  : 'A balance adjustment was posted to your account.',
+              url: '/wallet',
+            },
+            options?.sendPushFn
+          );
         }
         res.status(outcome.status).json(outcome.responseBody);
       } catch (err) {
@@ -3672,6 +3720,21 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           );
         }
 
+        if (outcome.accountStatus !== 'closed') {
+          dispatchPushPostCommit(
+            targetId,
+            {
+              title: outcome.accountStatus === 'suspended' ? 'Account Suspended' : 'Account Reactivated',
+              body:
+                outcome.accountStatus === 'suspended'
+                  ? 'Your account status has been updated by administration.'
+                  : 'Your account status has been restored to active.',
+              url: '/notifications',
+            },
+            options?.sendPushFn
+          );
+        }
+
         res.json({
           ok: true,
           message: `Account status updated to ${outcome.accountStatus}.`,
@@ -3797,6 +3860,7 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
 
         return {
           status: 200,
+          pushUserId: ownerId,
           data: mapKycRow(updKyc.rows[0]),
           recipientEmail: profRes.rows[0]?.email ?? null,
           recipientName: profRes.rows[0]?.full_name ?? null,
@@ -3821,6 +3885,19 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
           )
         );
       }
+
+      dispatchPushPostCommit(
+        outcome.pushUserId,
+        {
+          title: decision === 'approved' ? 'Identity Verification Approved' : 'Identity Verification Rejected',
+          body:
+            decision === 'approved'
+              ? 'Your identity verification was approved.'
+              : 'Your identity verification could not be approved.',
+          url: '/kyc',
+        },
+        options?.sendPushFn
+      );
 
       res.json({ ok: true, message: `KYC ${decision}.`, data: outcome.data });
     })
@@ -3921,11 +3998,26 @@ export function createAdminOpsRouter(options?: AdminOpsRouterOptions): Router {
 
         return {
           campaign,
+          targetUserIds: uniqueTargetIds,
           recipients: Array.from(uniqueTargetsById.values()).filter(
             (r): r is { email: string; fullName: string | null } => Boolean(r.email)
           ),
         };
       });
+
+      if (outcome.targetUserIds.length > 0) {
+        for (const uid of outcome.targetUserIds) {
+          dispatchPushPostCommit(
+            uid,
+            {
+              title: 'Zoomex Notification',
+              body: 'You have a new platform notification.',
+              url: '/notifications',
+            },
+            options?.sendPushFn
+          );
+        }
+      }
 
       if (outcome.recipients.length > 0) {
         void Promise.allSettled(

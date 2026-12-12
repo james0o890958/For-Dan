@@ -7,6 +7,7 @@ import { asyncHandler } from '../middleware/security';
 import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
 import { getSupabaseAdminClient, getSupabaseAuthClient } from '../supabase';
 import { verifyTotpCode } from '../services/totp';
+import { dispatchPushPostCommit, type SendPushToUserFn } from '../services/pushService';
 import {
   getAssetUsdtLivePrice,
   type UnavailableLivePriceResult,
@@ -38,6 +39,7 @@ export interface WithdrawalsRouterOptions {
   authMiddleware?: RequestHandler;
   preferDbPrice?: boolean;
   totpEncryptionKey?: string;
+  sendPushFn?: SendPushToUserFn;
   verifyPasswordFn?: (email: string, password: string) => Promise<boolean>;
   getAssetUsdtPriceFn?: (
     assetSymbol: string,
@@ -676,6 +678,16 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
         return;
       }
 
+      dispatchPushPostCommit(
+        actor.userId,
+        {
+          title: 'Withdrawal Processed',
+          body: 'Your withdrawal was processed.',
+          url: '/transactions',
+        },
+        options?.sendPushFn
+      );
+
       res.status(outcome.status).json({ ok: true, data: outcome.data });
     } catch (err) {
       const mapped = classifyPgError(err);
@@ -1157,6 +1169,28 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           return;
         }
 
+        if (outcome.data.status === 'REJECTED') {
+          dispatchPushPostCommit(
+            outcome.data.userId,
+            {
+              title: 'Withdrawal Rejected',
+              body: 'Your withdrawal request was rejected.',
+              url: '/notifications',
+            },
+            options?.sendPushFn
+          );
+        } else if (outcome.data.status === 'APPROVED') {
+          dispatchPushPostCommit(
+            outcome.data.userId,
+            {
+              title: 'Withdrawal Approved',
+              body: 'Your withdrawal was approved.',
+              url: '/transactions',
+            },
+            options?.sendPushFn
+          );
+        }
+
         res.json({ ok: true, data: outcome.data });
       } catch (err) {
         const mapped = classifyPgError(err);
@@ -1358,6 +1392,16 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
+
+        dispatchPushPostCommit(
+          outcome.data.userId,
+          {
+            title: 'Withdrawal Refunded',
+            body: 'Your withdrawal was refunded to your available balance.',
+            url: '/wallet',
+          },
+          options?.sendPushFn
+        );
 
         res.json({ ok: true, data: outcome.data });
       } catch (err) {

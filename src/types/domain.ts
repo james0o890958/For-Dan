@@ -222,6 +222,24 @@ export interface DepositAddress {
   createdAt: string;
 }
 
+export type DepositAddressRequestStatus = 'PENDING' | 'FULFILLED' | 'CANCELLED';
+
+export interface DepositAddressRequest {
+  id: string;
+  userId: string;
+  customerEmail?: string | null;
+  customerFullName?: string | null;
+  customerPublicUserId?: string | null;
+  assetSymbol: string;
+  networkCode: string;
+  status: DepositAddressRequestStatus;
+  assignedAddressId: string | null;
+  fulfilledBy: string | null;
+  fulfilledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface DepositRecord {
   id: string;
   userId: string;

@@ -24,7 +24,7 @@ export function isContentHashedViteAsset(urlPath: string): boolean {
 
 export function resolveStaticCacheControl(relativeUrlPath: string): string {
   const normalized = relativeUrlPath.startsWith('/') ? relativeUrlPath : `/${relativeUrlPath}`;
-  if (normalized === '/index.html') {
+  if (normalized === '/index.html' || normalized === '/sw.js') {
     return STATIC_CACHE_HEADERS.html;
   }
   if (isContentHashedViteAsset(normalized)) {

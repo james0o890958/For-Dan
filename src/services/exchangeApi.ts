@@ -6,6 +6,7 @@ import type {
   CompanyInventoryItem,
   ConversionRecord,
   DepositAddress,
+  DepositAddressRequest,
   DepositRecord,
   KycSubmission,
   LedgerEntry,
@@ -153,6 +154,7 @@ export interface WalletSummaryPayload {
   role: AppRole;
   balances: WalletBalance[];
   depositAddresses: DepositAddress[];
+  depositAddressRequests?: DepositAddressRequest[];
   assets: Asset[];
   networks: NetworkConfig[];
   tradingPairs: TradingPair[];
@@ -253,8 +255,31 @@ export const exchangeApi = {
   markAllNotificationsRead: () =>
     apiRequest<{ updatedCount: number }>('/api/notifications/read-all', { method: 'POST' }),
 
+  // Web Push device subscription
+  getPushPublicKey: () => apiRequest<{ publicKey: string }>('/api/push/public-key'),
+  subscribePush: (subscription: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+  }) =>
+    apiRequest<{ id: string; endpoint: string }>('/api/push/subscribe', {
+      method: 'POST',
+      body: { subscription },
+    }),
+  unsubscribePush: (endpoint: string) =>
+    apiRequest<{ deleted: boolean }>('/api/push/subscribe', {
+      method: 'DELETE',
+      body: { endpoint },
+    }),
+
   // Customer deposits
   fetchCustomerDeposits: () => apiRequest<DepositRecord[]>('/api/deposits'),
+  fetchCustomerDepositAddressRequests: () =>
+    apiRequest<DepositAddressRequest[]>('/api/deposits/address-requests'),
+  requestDepositAddress: (payload: { assetSymbol: string; networkCode: string }) =>
+    apiRequest<DepositAddressRequest>('/api/deposits/address-requests', {
+      method: 'POST',
+      body: payload,
+    }),
   submitDeposit: (payload: {
     assetSymbol: string;
     networkCode: string;
@@ -372,6 +397,8 @@ export const exchangeApi = {
   fetchAdminTradingSummary: () => apiRequest<AdminTradingSummaryPayload>('/api/admin/trading/summary'),
   fetchAdminDeposits: () => apiRequest<DepositRecord[]>('/api/admin/deposits'),
   fetchAdminDepositAddresses: () => apiRequest<DepositAddress[]>('/api/admin/deposits/addresses'),
+  fetchAdminDepositAddressRequests: () =>
+    apiRequest<DepositAddressRequest[]>('/api/admin/deposits/address-requests'),
   assignDepositAddress: (payload: {
     userId: string;
     assetSymbol: string;

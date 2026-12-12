@@ -35,6 +35,7 @@ import {
 } from '../../src/utils/manualPurchaseEngine';
 import { parseToScaled, scaledToFixed, subScaled } from '../../src/utils/decimalMath';
 import { getVerifiedLivePrice } from '../services/marketFeed';
+import { dispatchPushPostCommit, type SendPushToUserFn } from '../services/pushService';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -1082,6 +1083,7 @@ export interface PurchaseOrdersRouterOptions {
   store?: PurchaseOrderStore;
   pool?: Pool;
   preferDbPrice?: boolean;
+  sendPushFn?: SendPushToUserFn;
 }
 
 export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions): Router {
@@ -1318,6 +1320,18 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
       }
+      const createdOrder = outcome.responseBody.data as ManualPurchaseOrder | undefined;
+      if (createdOrder?.userId) {
+        dispatchPushPostCommit(
+          createdOrder.userId,
+          {
+            title: 'Purchase Order Created',
+            body: 'Your purchase order was created. View instructions to complete payment.',
+            url: '/transactions',
+          },
+          options?.sendPushFn
+        );
+      }
       res.status(outcome.status).json(outcome.responseBody);
     })
   );
@@ -1444,6 +1458,18 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
+      }
+      const updatedOrder = outcome.responseBody.data as ManualPurchaseOrder | undefined;
+      if (updatedOrder?.userId) {
+        dispatchPushPostCommit(
+          updatedOrder.userId,
+          {
+            title: 'Payment Reference Submitted',
+            body: 'Your payment reference has been queued for review.',
+            url: '/transactions',
+          },
+          options?.sendPushFn
+        );
       }
       res.status(outcome.status).json(outcome.responseBody);
     })
@@ -1812,6 +1838,24 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
       }
+      const reviewedOrder = outcome.responseBody.data as ManualPurchaseOrder | undefined;
+      if (reviewedOrder?.userId) {
+        const body =
+          reviewedOrder.status === 'APPROVED'
+            ? 'Your purchase payment was approved for fulfilment.'
+            : reviewedOrder.status === 'REJECTED'
+              ? 'Your purchase order was rejected. Open notifications for details.'
+              : 'Your purchase order is now under review.';
+        dispatchPushPostCommit(
+          reviewedOrder.userId,
+          {
+            title: 'Purchase Order Updated',
+            body,
+            url: reviewedOrder.status === 'REJECTED' ? '/notifications' : '/transactions',
+          },
+          options?.sendPushFn
+        );
+      }
       res.status(outcome.status).json(outcome.responseBody);
     })
   );
@@ -1926,6 +1970,18 @@ export function createPurchaseOrdersRouter(options?: PurchaseOrdersRouterOptions
       if ('code' in outcome) {
         res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
         return;
+      }
+      const fulfilledOrder = outcome.responseBody.data as ManualPurchaseOrder | undefined;
+      if (fulfilledOrder?.userId) {
+        dispatchPushPostCommit(
+          fulfilledOrder.userId,
+          {
+            title: 'Purchase Order Completed',
+            body: 'Your purchase order has been completed and credited to your wallet.',
+            url: '/wallet',
+          },
+          options?.sendPushFn
+        );
       }
       res.status(outcome.status).json(outcome.responseBody);
     })

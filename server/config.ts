@@ -34,6 +34,7 @@ export interface ServerConfigStatus {
   resendConfigured: boolean;
   resendFromEmail: string;
   totpEncryptionConfigured: boolean;
+  vapidConfigured: boolean;
 }
 
 export function stripSurroundingQuotes(raw?: string): { value: string; hadQuotes: boolean } {
@@ -267,6 +268,9 @@ export function getEnvConfig() {
     stripSurroundingQuotes(process.env.RESEND_FROM_EMAIL).value ||
     'Zoomex <no-reply@zoomex-one.com>';
   const totpEncryptionKey = stripSurroundingQuotes(process.env.TOTP_ENCRYPTION_KEY).value || null;
+  const vapidPublicKey = stripSurroundingQuotes(process.env.VAPID_PUBLIC_KEY).value || null;
+  const vapidPrivateKey = stripSurroundingQuotes(process.env.VAPID_PRIVATE_KEY).value || null;
+  const vapidSubject = stripSurroundingQuotes(process.env.VAPID_SUBJECT).value || null;
 
   const status: ServerConfigStatus = {
     supabaseUrlConfigured: Boolean(normalizedSupabaseUrl),
@@ -302,6 +306,7 @@ export function getEnvConfig() {
     resendConfigured: Boolean(resendApiKey),
     resendFromEmail,
     totpEncryptionConfigured: Boolean(totpEncryptionKey || supabaseServiceRoleKey),
+    vapidConfigured: Boolean(vapidPublicKey && vapidPrivateKey && vapidSubject),
   };
 
   return {
@@ -317,6 +322,9 @@ export function getEnvConfig() {
     resendApiKey,
     resendFromEmail,
     totpEncryptionKey,
+    vapidPublicKey,
+    vapidPrivateKey,
+    vapidSubject,
     status,
   };
 }

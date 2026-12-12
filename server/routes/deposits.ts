@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import { Router, type RequestHandler } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db';
-import { requireAdmin, requireAuth } from '../middleware/auth';
+import { isAdminRole, requireAdmin, requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/security';
 import { executeWithIdempotency, extractIdempotencyKey } from '../services/idempotency';
+import { realtimeEvents, type RealtimeEventBus } from '../services/realtimeEvents';
+import { dispatchPushPostCommit, type SendPushToUserFn } from '../services/pushService';
 import {
   sendDepositEmail,
   sendTransactionalEmailBestEffort,
@@ -16,6 +18,8 @@ import type {
   AppRole,
   Asset,
   DepositAddress,
+  DepositAddressRequest,
+  DepositAddressRequestStatus,
   DepositRecord,
   DepositStatus,
   KycStatus,
@@ -41,6 +45,13 @@ function classifyPgError(err: unknown): { status: number; code: string; message:
   const msg = e.message ?? 'Database operation failed.';
 
   if (e.code === '23505') {
+    if (e.constraint?.includes('uq_deposit_address_requests_pending') || msg.includes('uq_deposit_address_requests_pending')) {
+      return {
+        status: 409,
+        code: 'DUPLICATE_REQUEST',
+        message: 'A deposit address request for this asset and network is already pending.',
+      };
+    }
     if (e.constraint?.includes('deposit_addresses') || msg.includes('uq_deposit_addresses_network_addr_memo')) {
       return {
         status: 409,
@@ -129,6 +140,24 @@ function mapDepositAddressRow(row: Record<string, unknown>): DepositAddress {
     address: String(row.address),
     memoOrTag: row.memo_or_tag ? String(row.memo_or_tag) : null,
     createdAt: toIso(row.created_at) ?? '',
+  };
+}
+
+function mapDepositAddressRequestRow(row: Record<string, unknown>): DepositAddressRequest {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    customerEmail: row.customer_email ? String(row.customer_email) : null,
+    customerFullName: row.customer_full_name ? String(row.customer_full_name) : null,
+    customerPublicUserId: row.customer_public_user_id ? String(row.customer_public_user_id) : null,
+    assetSymbol: String(row.asset_symbol),
+    networkCode: String(row.network_code),
+    status: String(row.status) as DepositAddressRequestStatus,
+    assignedAddressId: row.assigned_address_id ? String(row.assigned_address_id) : null,
+    fulfilledBy: row.fulfilled_by ? String(row.fulfilled_by) : null,
+    fulfilledAt: toIso(row.fulfilled_at),
+    createdAt: toIso(row.created_at) ?? '',
+    updatedAt: toIso(row.updated_at) ?? '',
   };
 }
 
@@ -272,11 +301,21 @@ export interface DepositsRouterOptions {
   authMiddleware?: RequestHandler;
   pool?: Pool;
   sendEmailFn?: EmailTransportFn;
+  realtimeBus?: RealtimeEventBus;
+  sendPushFn?: SendPushToUserFn;
 }
 
 export function createDepositsRouter(options?: DepositsRouterOptions): Router {
   const router = Router();
   const auth = options?.authMiddleware ?? requireAuth;
+  const bus = options?.realtimeBus ?? realtimeEvents;
+
+  // Authenticated real-time event stream (Server-Sent Events)
+  router.get('/events/stream', auth, (req, res) => {
+    const actor = req.auth!;
+    const isAdminStream = isAdminRole(actor.role) && req.hostContext?.mode !== 'main';
+    bus.handleStream(req, res, { userId: actor.userId, isAdmin: isAdminStream });
+  });
 
   async function runInTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     if (!options?.pool) {
@@ -303,7 +342,17 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
     asyncHandler(async (req, res) => {
       const userId = req.auth!.userId;
       const data = await runInTx(async (client) => {
-        const [profileRes, balRes, addrRes, assetRes, netRes, pairRes, notifRes, msRes] = await Promise.all([
+        const [
+          profileRes,
+          balRes,
+          addrRes,
+          addrReqRes,
+          assetRes,
+          netRes,
+          pairRes,
+          notifRes,
+          msRes,
+        ] = await Promise.all([
           client.query(
             `SELECT id, public_user_id, email, full_name, phone, totp_enabled,
                     account_status, kyc_status, preferred_language, referral_code, created_at::text AS created_at
@@ -326,6 +375,16 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
              FROM public.deposit_addresses
              WHERE user_id = $1 AND is_active = TRUE
              ORDER BY created_at DESC`,
+            [userId]
+          ),
+          client.query(
+            `SELECT id, user_id, asset_symbol, network_code, status, assigned_address_id,
+                    fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                    created_at::text AS created_at, updated_at::text AS updated_at
+             FROM public.deposit_address_requests
+             WHERE user_id = $1
+             ORDER BY created_at DESC
+             LIMIT 100`,
             [userId]
           ),
           client.query(
@@ -377,6 +436,7 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           role: req.auth!.role,
           balances: balRes.rows.map(mapBalanceRow),
           depositAddresses: addrRes.rows.map(mapDepositAddressRow),
+          depositAddressRequests: addrReqRes.rows.map(mapDepositAddressRequestRow),
           assets: assetRes.rows.map(mapAssetRow),
           networks: netRes.rows.map(mapNetworkRow),
           tradingPairs: pairRes.rows.map(mapPairRow),
@@ -398,6 +458,223 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
       }
 
       res.json({ ok: true, data });
+    })
+  );
+
+  // Customer: list own deposit address requests
+  router.get(
+    '/deposits/address-requests',
+    auth,
+    asyncHandler(async (req, res) => {
+      const userId = req.auth!.userId;
+      const rows = await runInTx(async (client) => {
+        const result = await client.query(
+          `SELECT id, user_id, asset_symbol, network_code, status, assigned_address_id,
+                  fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                  created_at::text AS created_at, updated_at::text AS updated_at
+           FROM public.deposit_address_requests
+           WHERE user_id = $1
+           ORDER BY created_at DESC
+           LIMIT 100`,
+          [userId]
+        );
+        return result.rows.map(mapDepositAddressRequestRow);
+      });
+      res.json({ ok: true, data: rows });
+    })
+  );
+
+  // Customer: create a persistent deposit address request for admin fulfillment
+  router.post(
+    '/deposits/address-requests',
+    auth,
+    asyncHandler(async (req, res) => {
+      const actor = req.auth!;
+      const { assetSymbol, networkCode } = req.body ?? {};
+      const cleanedAsset = typeof assetSymbol === 'string' ? assetSymbol.trim().toUpperCase() : '';
+      const cleanedNet = typeof networkCode === 'string' ? networkCode.trim().toUpperCase() : '';
+
+      if (!cleanedAsset || !cleanedNet) {
+        res.status(400).json({
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'assetSymbol and networkCode are required.',
+        });
+        return;
+      }
+
+      try {
+        const outcome = await runInTx(async (client) => {
+          await client.query('SELECT public.acquire_user_account_lock($1)', [actor.userId]);
+
+          const profileRes = await client.query<{
+            account_status: AccountStatus;
+            full_name: string;
+            email: string;
+            public_user_id: string;
+          }>(
+            `SELECT account_status, full_name, email, public_user_id
+             FROM public.profiles
+             WHERE id = $1
+             FOR KEY SHARE`,
+            [actor.userId]
+          );
+          const profile = profileRes.rows[0];
+          if (!profile || profile.account_status !== 'active') {
+            return {
+              status: 403,
+              code: 'ACCOUNT_INACTIVE',
+              message: `Account is ${profile?.account_status ?? 'inactive'}. Deposit address requests are disabled.`,
+            } as const;
+          }
+
+          const netRes = await client.query<{
+            asset_symbol: string;
+            code: string;
+            is_deposit_enabled: boolean;
+          }>(
+            `SELECT asset_symbol, code, is_deposit_enabled
+             FROM public.networks
+             WHERE UPPER(asset_symbol) = $1 AND UPPER(code) = $2
+             LIMIT 1`,
+            [cleanedAsset, cleanedNet]
+          );
+          const net = netRes.rows[0];
+          if (!net) {
+            return {
+              status: 400,
+              code: 'VALIDATION_ERROR',
+              message: `Unsupported asset or network (${cleanedAsset} / ${cleanedNet}).`,
+            } as const;
+          }
+          if (!net.is_deposit_enabled) {
+            return {
+              status: 400,
+              code: 'NETWORK_DISABLED',
+              message: `Deposits on ${net.code} are currently disabled.`,
+            } as const;
+          }
+
+          const existingAddrRes = await client.query<{ id: string }>(
+            `SELECT id
+             FROM public.deposit_addresses
+             WHERE user_id = $1 AND asset_symbol = $2 AND network_code = $3 AND is_active = TRUE
+             LIMIT 1`,
+            [actor.userId, net.asset_symbol, net.code]
+          );
+          if (existingAddrRes.rows.length > 0) {
+            return {
+              status: 409,
+              code: 'ALREADY_ASSIGNED',
+              message: 'A personal deposit address is already assigned for this asset and network.',
+            } as const;
+          }
+
+          const pendingReqRes = await client.query<{ id: string }>(
+            `SELECT id
+             FROM public.deposit_address_requests
+             WHERE user_id = $1 AND asset_symbol = $2 AND network_code = $3 AND status = 'PENDING'
+             LIMIT 1`,
+            [actor.userId, net.asset_symbol, net.code]
+          );
+          if (pendingReqRes.rows.length > 0) {
+            return {
+              status: 409,
+              code: 'DUPLICATE_REQUEST',
+              message: 'A deposit address request for this asset and network is already pending.',
+            } as const;
+          }
+
+          const reqId = crypto.randomUUID();
+          const insertRes = await client.query(
+            `INSERT INTO public.deposit_address_requests (
+               id, user_id, asset_symbol, network_code, status
+             ) VALUES ($1, $2, $3, $4, 'PENDING')
+             RETURNING id, user_id, asset_symbol, network_code, status, assigned_address_id,
+                       fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                       created_at::text AS created_at, updated_at::text AS updated_at`,
+            [reqId, actor.userId, net.asset_symbol, net.code]
+          );
+          const customerRequest = mapDepositAddressRequestRow(insertRes.rows[0]);
+          const enrichedRequest: DepositAddressRequest = {
+            ...customerRequest,
+            customerFullName: profile.full_name,
+            customerEmail: profile.email,
+            customerPublicUserId: profile.public_user_id,
+          };
+
+          const adminsRes = await client.query<{ user_id: string }>(
+            `SELECT DISTINCT ur.user_id
+             FROM public.user_roles ur
+             JOIN public.profiles p ON p.id = ur.user_id
+             WHERE ur.role IN ('super_admin', 'operations_admin', 'finance_admin', 'compliance_admin')
+               AND p.account_status = 'active'`
+          );
+
+          const adminNotifications: NotificationItem[] = [];
+          for (const adminRow of adminsRes.rows) {
+            const notifRes = await client.query(
+              `INSERT INTO public.notifications (user_id, title, message, category)
+               VALUES ($1, $2, $3, 'Deposit')
+               RETURNING id, campaign_id, user_id, title, message, category, is_read,
+                         read_at::text AS read_at, created_at::text AS created_at`,
+              [
+                adminRow.user_id,
+                `Deposit Address Request (${net.asset_symbol} · ${net.code})`,
+                `${profile.full_name} (${profile.email}) requested a ${net.asset_symbol} (${net.code}) deposit address.`,
+              ]
+            );
+            if (notifRes.rows[0]) {
+              adminNotifications.push(mapNotificationRow(notifRes.rows[0]));
+            }
+          }
+
+          return {
+            status: 201,
+            customerRequest,
+            enrichedRequest,
+            adminNotifications,
+          } as const;
+        });
+
+        if ('code' in outcome) {
+          res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
+          return;
+        }
+
+        bus.publishToAdmins('deposit_address_request.created', {
+          request: outcome.enrichedRequest,
+        });
+        bus.publishToUser(actor.userId, 'deposit_address_request.created', {
+          request: outcome.customerRequest,
+        });
+        for (const notif of outcome.adminNotifications) {
+          bus.publishToUser(notif.userId, 'notification.created', { notification: notif });
+          dispatchPushPostCommit(
+            notif.userId,
+            {
+              title: 'Deposit Address Request',
+              body: 'A customer requested a deposit address.',
+              url: '/admin/deposits',
+            },
+            options?.sendPushFn
+          );
+        }
+
+        res.status(201).json({
+          ok: true,
+          message:
+            'Your deposit address request has been sent. We’ll notify you when your address is ready.',
+          data: outcome.customerRequest,
+        });
+      } catch (err) {
+        const mapped = classifyPgError(err);
+        if (mapped) {
+          res.status(mapped.status).json({ ok: false, code: mapped.code, message: mapped.message });
+          return;
+        }
+        throw err;
+      }
     })
   );
 
@@ -715,6 +992,16 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           );
         }
 
+        dispatchPushPostCommit(
+          actor.userId,
+          {
+            title: 'Deposit Submitted',
+            body: 'Your deposit notification was submitted for review.',
+            url: '/deposit',
+          },
+          options?.sendPushFn
+        );
+
         res.status(201).json({ ok: true, data: outcome.data });
       } catch (err) {
         const mapped = classifyPgError(err);
@@ -846,6 +1133,33 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
     })
   );
 
+  // Admin: list all customer deposit address requests
+  router.get(
+    '/admin/deposits/address-requests',
+    auth,
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      const rows = await runInTx(async (client) => {
+        const result = await client.query(
+          `SELECT r.id, r.user_id, r.asset_symbol, r.network_code, r.status,
+                  r.assigned_address_id, r.fulfilled_by,
+                  r.fulfilled_at::text AS fulfilled_at,
+                  r.created_at::text AS created_at,
+                  r.updated_at::text AS updated_at,
+                  p.email AS customer_email,
+                  p.full_name AS customer_full_name,
+                  p.public_user_id AS customer_public_user_id
+           FROM public.deposit_address_requests r
+           LEFT JOIN public.profiles p ON p.id = r.user_id
+           ORDER BY CASE WHEN r.status = 'PENDING' THEN 0 ELSE 1 END, r.created_at DESC
+           LIMIT 250`
+        );
+        return result.rows.map(mapDepositAddressRequestRow);
+      });
+      res.json({ ok: true, data: rows });
+    })
+  );
+
   // Admin: assign genuine deposit address to a customer
   router.post(
     '/admin/deposits/addresses',
@@ -880,9 +1194,11 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           const custRes = await client.query<{
             id: string;
             public_user_id: string;
+            full_name: string;
+            email: string;
             account_status: AccountStatus;
           }>(
-            `SELECT id, public_user_id, account_status
+            `SELECT id, public_user_id, full_name, email, account_status
              FROM public.profiles
              WHERE id = $1
              FOR KEY SHARE`,
@@ -959,6 +1275,31 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
           );
           const savedAddr = mapDepositAddressRow(upsertRes.rows[0]);
 
+          const fulfillRes = await client.query(
+            `UPDATE public.deposit_address_requests
+             SET status = 'FULFILLED',
+                 assigned_address_id = $4,
+                 fulfilled_by = $5,
+                 fulfilled_at = NOW(),
+                 updated_at = NOW()
+             WHERE user_id = $1
+               AND asset_symbol = $2
+               AND network_code = $3
+               AND status = 'PENDING'
+             RETURNING id, user_id, asset_symbol, network_code, status, assigned_address_id,
+                       fulfilled_by, fulfilled_at::text AS fulfilled_at,
+                       created_at::text AS created_at, updated_at::text AS updated_at`,
+            [cleanedUserId, net.asset_symbol, net.code, savedAddr.id, actor.userId]
+          );
+          const fulfilledRequest: DepositAddressRequest | null = fulfillRes.rows[0]
+            ? {
+                ...mapDepositAddressRequestRow(fulfillRes.rows[0]),
+                customerFullName: customer.full_name,
+                customerEmail: customer.email,
+                customerPublicUserId: customer.public_user_id,
+              }
+            : null;
+
           await client.query(
             `INSERT INTO public.admin_audit_logs (
                admin_user_id, admin_label, action, affected_user_id, affected_public_user_id,
@@ -974,24 +1315,60 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             ]
           );
 
-          await client.query(
+          const readyText = `Your ${savedAddr.assetSymbol} deposit address is ready.`;
+          const notifRes = await client.query(
             `INSERT INTO public.notifications (user_id, title, message, category)
-             VALUES ($1, $2, $3, 'Deposit')`,
+             VALUES ($1, $2, $3, 'Deposit')
+             RETURNING id, campaign_id, user_id, title, message, category, is_read,
+                       read_at::text AS read_at, created_at::text AS created_at`,
             [
               cleanedUserId,
-              `Deposit Address Assigned (${savedAddr.assetSymbol} · ${savedAddr.networkCode})`,
-              `An administrator assigned your custody deposit address for ${savedAddr.assetSymbol} on ${savedAddr.networkCode}.`,
+              readyText,
+              `${readyText} (${savedAddr.assetSymbol} · ${savedAddr.networkCode})`,
             ]
           );
+          const notification = notifRes.rows[0] ? mapNotificationRow(notifRes.rows[0]) : null;
 
-          return { status: 201, data: savedAddr } as const;
+          return {
+            status: 201,
+            data: savedAddr,
+            fulfilledRequest,
+            notification,
+          } as const;
         });
 
         if ('code' in outcome) {
           res.status(outcome.status).json({ ok: false, code: outcome.code, message: outcome.message });
           return;
         }
-        res.status(201).json({ ok: true, data: outcome.data });
+
+        bus.publishToUser(cleanedUserId, 'deposit_address.assigned', {
+          depositAddress: outcome.data,
+          fulfilledRequest: outcome.fulfilledRequest,
+          notification: outcome.notification,
+        });
+        bus.publishToAdmins('deposit_address.assigned', {
+          depositAddress: outcome.data,
+          fulfilledRequest: outcome.fulfilledRequest,
+        });
+
+        if (outcome.notification) {
+          dispatchPushPostCommit(
+            cleanedUserId,
+            {
+              title: 'Deposit Address Ready',
+              body: `Your ${outcome.data.assetSymbol} deposit address is ready.`,
+              url: '/deposit',
+            },
+            options?.sendPushFn
+          );
+        }
+
+        res.status(201).json({
+          ok: true,
+          data: outcome.data,
+          fulfilledRequest: outcome.fulfilledRequest,
+        });
       } catch (err) {
         const mapped = classifyPgError(err);
         if (mapped) {
@@ -1487,6 +1864,22 @@ export function createDepositsRouter(options?: DepositsRouterOptions): Router {
             )
           );
         }
+
+        dispatchPushPostCommit(
+          outcome.data.userId,
+          outcome.emailStatus === 'credited'
+            ? {
+                title: 'Deposit Credited',
+                body: 'Your deposit was credited.',
+                url: '/wallet',
+              }
+            : {
+                title: 'Deposit Rejected',
+                body: 'Your deposit submission was rejected.',
+                url: '/notifications',
+              },
+          options?.sendPushFn
+        );
 
         res.json({ ok: true, data: outcome.data });
       } catch (err) {

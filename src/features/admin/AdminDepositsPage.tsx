@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AdminLayout } from '../../components/layout/AdminLayout';
 import { DepositStatusLabel, EmptyState } from '../../components/ui/CommonPrimitives';
 import { useAppState } from '../../context/AppStateContext';
+import type { DepositAddressRequest } from '../../types/domain';
 import { canApproveDeposit } from '../../utils/exchangeEngine';
 import { formatQty } from '../../utils/tradingMath';
 
@@ -20,7 +21,9 @@ export type AdminDepositsWorkspaceProps = Pick<
   | 'assignDepositAddress'
   | 'saveReceivingAddress'
   | 'toggleReceivingAddressStatus'
->;
+> & {
+  depositAddressRequests?: DepositAddressRequest[];
+};
 
 export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
   deposits,
@@ -28,6 +31,7 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
   ledgerTransactions,
   profiles,
   depositAddresses,
+  depositAddressRequests = [],
   receivingAddresses,
   manualPurchaseOrders,
   confirmDepositFinality,
@@ -38,6 +42,7 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
   toggleReceivingAddressStatus,
 }) => {
   const [tab, setTab] = useState<'queue' | 'networks' | 'addresses'>('queue');
+  const assignAddressInputRef = useRef<HTMLInputElement | null>(null);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyDepositId, setBusyDepositId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -88,6 +93,39 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
     () => deposits.filter((d) => d.status === 'CREDITED' || d.status === 'REJECTED'),
     [deposits]
   );
+
+  const sortedAddressRequests = useMemo(() => {
+    return [...depositAddressRequests].sort((a, b) => {
+      if (a.status === 'PENDING' && b.status !== 'PENDING') return -1;
+      if (a.status !== 'PENDING' && b.status === 'PENDING') return 1;
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+  }, [depositAddressRequests]);
+
+  const pendingAddressRequests = useMemo(
+    () => sortedAddressRequests.filter((r) => r.status === 'PENDING'),
+    [sortedAddressRequests]
+  );
+
+  const adminAssetOptions = useMemo(
+    () => Array.from(new Set(['USDT', 'BTC', 'ETH', 'SOL', ...networks.map((n) => n.assetSymbol)])),
+    [networks]
+  );
+
+  const handlePrefillFromRequest = (reqItem: DepositAddressRequest) => {
+    setAddrCustomerUserId(reqItem.userId);
+    setAddrAsset(reqItem.assetSymbol);
+    setAddrNetworkCode(reqItem.networkCode);
+    setAddrValue('');
+    setAddrMemo('');
+    setFeedback(null);
+    setTab('addresses');
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        assignAddressInputRef.current?.focus();
+      }, 0);
+    }
+  };
 
   const startEditNetwork = (id: string) => {
     const found = networks.find((n) => n.id === id);
@@ -192,6 +230,11 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
               }`}
             >
               Deposit &amp; Receiving Addresses ({depositAddresses.length + receivingAddresses.length})
+              {pendingAddressRequests.length > 0 && (
+                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#D97706] text-white text-[10px] font-bold">
+                  {pendingAddressRequests.length} pending
+                </span>
+              )}
             </button>
           </div>
 
@@ -204,6 +247,25 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
             </p>
           )}
         </div>
+
+        {pendingAddressRequests.length > 0 && tab !== 'addresses' && (
+          <div
+            data-testid="pending-address-requests-banner"
+            className="rounded-xl bg-[#FEF3C7]/40 dark:bg-[#D97706]/15 border border-[#D97706]/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+          >
+            <p className="text-xs font-medium text-[#111214] dark:text-[#F4F5F7]">
+              {pendingAddressRequests.length} pending deposit address{' '}
+              {pendingAddressRequests.length === 1 ? 'request' : 'requests'} awaiting assignment.
+            </p>
+            <button
+              type="button"
+              onClick={() => setTab('addresses')}
+              className="px-3.5 py-1.5 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
+            >
+              Review Address Requests
+            </button>
+          </div>
+        )}
 
         {tab === 'queue' && (
           <div className="space-y-6">
@@ -603,6 +665,100 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
 
         {tab === 'addresses' && (
           <div className="space-y-6">
+            <section
+              data-testid="admin-address-requests"
+              className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-[#E2E4E9] dark:border-[#22242A] flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold">
+                    Address Requests ({sortedAddressRequests.length})
+                  </h2>
+                  <p className="text-xs text-[#686D76] dark:text-[#7E828A] mt-0.5">
+                    Customer deposit address requests appear here live. Assigning an address automatically fulfills the matching pending request.
+                  </p>
+                </div>
+                {pendingAddressRequests.length > 0 && (
+                  <span className="px-2.5 py-1 rounded bg-[#D97706]/15 text-[#D97706] text-xs font-semibold">
+                    {pendingAddressRequests.length} Pending
+                  </span>
+                )}
+              </div>
+
+              {sortedAddressRequests.length === 0 ? (
+                <p className="p-5 text-xs text-[#686D76] dark:text-[#7E828A]">
+                  No customer deposit address requests recorded yet.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-[#E8EAEE] dark:bg-[#262629] text-left text-[#686D76] dark:text-[#7E828A]">
+                        <th className="py-3 px-4 font-medium">Customer</th>
+                        <th className="py-3 px-4 font-medium">Asset</th>
+                        <th className="py-3 px-4 font-medium">Network</th>
+                        <th className="py-3 px-4 font-medium">Request Date</th>
+                        <th className="py-3 px-4 font-medium">Status</th>
+                        <th className="py-3 px-4 font-medium text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E2E4E9] dark:divide-[#1E1F23]">
+                      {sortedAddressRequests.map((reqItem) => {
+                        const cust = profileMap.get(reqItem.userId);
+                        const customerName = reqItem.customerFullName || cust?.fullName || 'Customer';
+                        const customerEmail = reqItem.customerEmail || cust?.email || '—';
+                        return (
+                          <tr key={reqItem.id}>
+                            <td className="py-3 px-4">
+                              <p className="font-semibold">{customerName}</p>
+                              <p className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                                {customerEmail}
+                              </p>
+                            </td>
+                            <td className="py-3 px-4 font-semibold">{reqItem.assetSymbol}</td>
+                            <td className="py-3 px-4 font-mono-num">{reqItem.networkCode}</td>
+                            <td className="py-3 px-4 text-[#686D76] dark:text-[#7E828A]">
+                              {new Date(reqItem.createdAt).toLocaleString()}
+                            </td>
+                            <td className="py-3 px-4">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold uppercase ${
+                                  reqItem.status === 'PENDING'
+                                    ? 'bg-[#D97706]/15 text-[#D97706]'
+                                    : reqItem.status === 'FULFILLED'
+                                      ? 'bg-[#10C478]/15 text-[#10C478]'
+                                      : 'bg-[#E8EAEE] dark:bg-[#242528] text-[#686D76] dark:text-[#9CA0A8]'
+                                }`}
+                              >
+                                {reqItem.status}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              {reqItem.status === 'PENDING' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handlePrefillFromRequest(reqItem)}
+                                  className="px-3 py-1.5 rounded-full bg-[#004AE2] text-white text-xs font-semibold hover:bg-[#003ec0]"
+                                >
+                                  Assign Address
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-[#686D76] dark:text-[#7E828A]">
+                                  {reqItem.fulfilledAt
+                                    ? `Fulfilled ${new Date(reqItem.fulfilledAt).toLocaleDateString()}`
+                                    : '—'}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
             <form
               onSubmit={handleAssignAddress}
               className="rounded-2xl bg-white dark:bg-[#141518] border border-[#E2E4E9] dark:border-[#22242A] p-6 space-y-4 max-w-2xl"
@@ -647,7 +803,7 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
                       }}
                       className="w-full h-11 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs"
                     >
-                      {['USDT', 'BTC', 'ETH', 'SOL'].map((sym) => (
+                      {adminAssetOptions.map((sym) => (
                         <option key={sym} value={sym}>
                           {sym}
                         </option>
@@ -679,11 +835,12 @@ export const AdminDepositsWorkspace: React.FC<AdminDepositsWorkspaceProps> = ({
                   Deposit Address
                 </label>
                 <input
+                  ref={assignAddressInputRef}
                   id="admin-addr"
                   type="text"
                   value={addrValue}
                   onChange={(e) => setAddrValue(e.target.value)}
-                  placeholder="e.g. 0x71C... or TXYZ..."
+                  placeholder="Enter deposit address"
                   required
                   className="w-full h-11 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] font-mono-num text-xs"
                 />
@@ -981,6 +1138,7 @@ export const AdminDepositsPage: React.FC = () => {
         ledgerTransactions={state.ledgerTransactions}
         profiles={state.profiles}
         depositAddresses={state.depositAddresses}
+        depositAddressRequests={state.depositAddressRequests}
         receivingAddresses={state.receivingAddresses}
         manualPurchaseOrders={state.manualPurchaseOrders}
         confirmDepositFinality={state.confirmDepositFinality}

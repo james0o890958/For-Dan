@@ -39,6 +39,7 @@ import {
   normalizeReferralCodeInput,
   processRegistrationReferral,
 } from './referrals';
+import { dispatchPushPostCommit, type SendPushToUserFn } from '../services/pushService';
 import type { AccountStatus, AppRole, KycStatus } from '../../src/types/domain';
 
 const DEFAULT_CHALLENGE_TTL_SECONDS = 15 * 60;
@@ -275,6 +276,7 @@ export interface AuthRouterOptions {
   };
   sessionDeps?: AuthMiddlewareDependencies;
   authService?: AuthRouteServiceOverrides;
+  sendPushFn?: SendPushToUserFn;
   fetchBalancesForUser?: (userId: string) => Promise<
     Array<{
       id: string;
@@ -796,6 +798,7 @@ export function createAuthRouterWithLimiters(
       const expiresAtIso = new Date(nowMs + challengeTtlSeconds * 1000).toISOString();
       const connectionContext = extractServerConnectionContext(req);
       const registrationIp = connectionContext.ipInfo.ip ?? null;
+      let referralPushType: 'credited' | 'held_review' | null = null;
 
       try {
         await runInTx(async (client) => {
@@ -872,12 +875,13 @@ export function createAuthRouterWithLimiters(
           );
 
           if (inviterUserId) {
-            await processRegistrationReferral(client, {
+            const refRes = await processRegistrationReferral(client, {
               inviterUserId,
               inviteeUserId: authUserId,
               referralCodeUsed: normalizedReferralCode,
               registrationIp,
             });
+            referralPushType = refRes.inviterNotification;
           }
 
           await client.query(
@@ -923,6 +927,24 @@ export function createAuthRouterWithLimiters(
           message: 'Account initialization failed. Please try again later.',
         });
         return;
+      }
+
+      if (inviterUserId && referralPushType) {
+        dispatchPushPostCommit(
+          inviterUserId,
+          referralPushType === 'credited'
+            ? {
+                title: 'Referral Reward Credited',
+                body: 'You earned a referral reward for an invited registration.',
+                url: '/referrals',
+              }
+            : {
+                title: 'Referral Held for Review',
+                body: 'A referral registration is pending compliance review.',
+                url: '/referrals',
+              },
+          options?.sendPushFn
+        );
       }
 
       const emailDelivery = await sendVerificationCodeEmail(
