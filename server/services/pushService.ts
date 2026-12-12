@@ -165,6 +165,35 @@ export function isValidVapidPublicKey(rawKey: unknown): boolean {
     if (bytes.length !== 65 || bytes[0] !== 0x04) {
       return false;
     }
+
+    // Cryptographic curve point validation for P-256 (secp256r1)
+    if (typeof crypto !== 'undefined' && typeof crypto.createPublicKey === 'function') {
+      try {
+        const pubKeyObj = crypto.createPublicKey({
+          key: Buffer.concat([
+            Buffer.from([
+              0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+              0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01,
+              0x07, 0x03, 0x42, 0x00,
+            ]),
+            Buffer.from(bytes),
+          ]),
+          format: 'der',
+          type: 'spki',
+        });
+        if (
+          pubKeyObj.asymmetricKeyType !== 'ec' ||
+          !['prime256v1', 'secp256r1'].includes(
+            (pubKeyObj.asymmetricKeyDetails as { namedCurve?: string })?.namedCurve ?? ''
+          )
+        ) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+
     return true;
   } catch {
     return false;
@@ -181,6 +210,37 @@ export function getServerVapidConfig(): ServerVapidConfig | null {
   ) {
     return null;
   }
+
+  // Securely verify that vapidPublicKey matches vapidPrivateKey
+  try {
+    const pvtBytes = Buffer.from(
+      (env.vapidPrivateKey + '='.repeat((4 - (env.vapidPrivateKey.length % 4)) % 4))
+        .replace(/-/g, '+')
+        .replace(/_/g, '/'),
+      'base64'
+    );
+    const pvtKeyObj = crypto.createPrivateKey({
+      key: pvtBytes,
+      format: 'der',
+      type: 'pkcs8',
+    });
+    const derivedPubKeyObj = crypto.createPublicKey(pvtKeyObj);
+    const derivedPubKeyDer = derivedPubKeyObj.export({ format: 'der', type: 'spki' });
+    const derivedRaw = derivedPubKeyDer.subarray(derivedPubKeyDer.length - 65);
+    const configuredRaw = Buffer.from(
+      (env.vapidPublicKey + '='.repeat((4 - (env.vapidPublicKey.length % 4)) % 4))
+        .replace(/-/g, '+')
+        .replace(/_/g, '/'),
+      'base64'
+    );
+    if (!derivedRaw.equals(configuredRaw)) {
+      console.warn('VAPID public key does not match private key.');
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
   return {
     publicKey: env.vapidPublicKey,
     privateKey: env.vapidPrivateKey,
