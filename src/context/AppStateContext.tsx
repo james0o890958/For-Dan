@@ -3523,7 +3523,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         message:
           apiRes.data.status === 'APPROVED'
             ? 'Withdrawal approved and queued for manual external settlement.'
-            : 'First approval recorded. Second distinct administrator approval required.',
+            : 'Withdrawal approval recorded.',
       };
     }
 
@@ -3591,7 +3591,7 @@ export const AppStateProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       message:
         res.data.status === 'APPROVED'
           ? 'Withdrawal approved and awaiting manual external settlement.'
-          : 'First approval recorded. Second distinct administrator approval required.',
+          : 'Withdrawal approval recorded.',
     };
   };
 

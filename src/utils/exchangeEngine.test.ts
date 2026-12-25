@@ -114,7 +114,7 @@ test('applyDepositApproval credits customer balance exactly once and blocks dupl
   assert.equal(second.ok, false);
 });
 
-test('previewWithdrawal supports genuine TOTP or password fallback with dual approval for un-TOTP or high-value payouts', () => {
+test('previewWithdrawal supports genuine TOTP or password fallback and preserves high-risk classification with single-admin approval', () => {
   const invalidAddr = previewWithdrawal({
     accountStatus: 'active',
     kycStatus: 'approved',
@@ -142,7 +142,7 @@ test('previewWithdrawal supports genuine TOTP or password fallback with dual app
   assert.equal(highValue.valid, true);
   assert.equal(highValue.netReceived, 5998.5);
   assert.equal(highValue.riskLevel, 'high');
-  assert.equal(highValue.requiredApprovals, 2);
+  assert.equal(highValue.requiredApprovals, 1);
 
   const missingPasswordFallback = previewWithdrawal({
     accountStatus: 'active',
@@ -169,10 +169,10 @@ test('previewWithdrawal supports genuine TOTP or password fallback with dual app
   });
   assert.equal(validPasswordFallback.valid, true);
   assert.equal(validPasswordFallback.riskLevel, 'high');
-  assert.equal(validPasswordFallback.requiredApprovals, 2);
+  assert.equal(validPasswordFallback.requiredApprovals, 1);
 });
 
-test('withdrawal dual-approval blocks same admin twice, settles only after finality, and refunds on failure', () => {
+test('withdrawal single-admin review approves legacy dual-control records, preserves history, blocks REQUESTED/RISK_REVIEW, settles only after finality, and refunds on failure', () => {
   const baseWithdrawal: WithdrawalRequest = {
     id: 'wd-1',
     userId: 'cust-1',
@@ -201,40 +201,87 @@ test('withdrawal dual-approval blocks same admin twice, settles only after final
     updatedAt: '2026-11-15T00:00:00Z',
   };
 
-  const firstApproval = applyWithdrawalApprovalDecision({
+  // REQUESTED and RISK_REVIEW remain non-reviewable
+  assert.equal(
+    applyWithdrawalApprovalDecision({
+      withdrawal: { ...baseWithdrawal, status: 'REQUESTED' },
+      adminUserId: 'admin-1',
+      adminLabel: 'Claire Vance',
+      adminRole: 'super_admin',
+      decision: 'approved',
+      note: 'Attempt on REQUESTED',
+      nowIso: '2026-11-15T00:00:30Z',
+    }).ok,
+    false
+  );
+  assert.equal(
+    applyWithdrawalApprovalDecision({
+      withdrawal: { ...baseWithdrawal, status: 'RISK_REVIEW' },
+      adminUserId: 'admin-1',
+      adminLabel: 'Claire Vance',
+      adminRole: 'super_admin',
+      decision: 'approved',
+      note: 'Attempt on RISK_REVIEW',
+      nowIso: '2026-11-15T00:00:30Z',
+    }).ok,
+    false
+  );
+
+  // Rejection still requires a non-empty note
+  assert.equal(
+    applyWithdrawalApprovalDecision({
+      withdrawal: baseWithdrawal,
+      adminUserId: 'admin-1',
+      adminLabel: 'Claire Vance',
+      adminRole: 'super_admin',
+      decision: 'rejected',
+      note: '   ',
+      nowIso: '2026-11-15T00:00:45Z',
+    }).ok,
+    false
+  );
+
+  // Single admin immediately moves legacy requiredApprovals: 2 PENDING_ADMIN_APPROVAL to APPROVED
+  const singleApproval = applyWithdrawalApprovalDecision({
     withdrawal: baseWithdrawal,
     adminUserId: 'admin-1',
     adminLabel: 'Claire Vance',
     adminRole: 'super_admin',
     decision: 'approved',
-    note: 'First review ok',
+    note: 'Single admin review ok',
     nowIso: '2026-11-15T00:01:00Z',
   });
-  assert.equal(firstApproval.ok, true);
-  assert.equal(firstApproval.data?.status, 'PENDING_ADMIN_APPROVAL');
+  assert.equal(singleApproval.ok, true);
+  assert.equal(singleApproval.data?.status, 'APPROVED');
+  assert.equal(singleApproval.data?.approvals.length, 1);
 
-  const duplicateAdmin = applyWithdrawalApprovalDecision({
-    withdrawal: firstApproval.data!,
+  // Legacy record where the SAME admin already approved once before can be completed without duplicating the approval entry
+  const partiallyApprovedLegacy: WithdrawalRequest = {
+    ...baseWithdrawal,
+    approvals: [
+      {
+        adminUserId: 'admin-1',
+        adminLabel: 'Claire Vance',
+        role: 'super_admin',
+        decision: 'approved',
+        note: 'Prior first approval',
+        createdAt: '2026-11-15T00:00:50Z',
+      },
+    ],
+  };
+  const secondApproval = applyWithdrawalApprovalDecision({
+    withdrawal: partiallyApprovedLegacy,
     adminUserId: 'admin-1',
     adminLabel: 'Claire Vance',
     adminRole: 'super_admin',
     decision: 'approved',
-    note: 'Self second approve',
-    nowIso: '2026-11-15T00:02:00Z',
-  });
-  assert.equal(duplicateAdmin.ok, false);
-
-  const secondApproval = applyWithdrawalApprovalDecision({
-    withdrawal: firstApproval.data!,
-    adminUserId: 'admin-3',
-    adminLabel: 'Priya Nair',
-    adminRole: 'finance_admin',
-    decision: 'approved',
-    note: 'Second approval ok',
+    note: 'Complete legacy approval',
     nowIso: '2026-11-15T00:03:00Z',
   });
   assert.equal(secondApproval.ok, true);
   assert.equal(secondApproval.data?.status, 'APPROVED');
+  assert.equal(secondApproval.data?.approvals.length, 1);
+  assert.equal(secondApproval.data?.approvals[0].note, 'Prior first approval');
 
   const reservedBalances: WalletBalance[] = [
     {

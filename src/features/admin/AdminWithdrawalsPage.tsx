@@ -1,7 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { AdminLayout } from '../../components/layout/AdminLayout';
-import { EmptyState, WithdrawalStatusLabel } from '../../components/ui/CommonPrimitives';
+import {
+  ConfirmDialog,
+  EmptyState,
+  WithdrawalStatusLabel,
+} from '../../components/ui/CommonPrimitives';
 import { useAppState } from '../../context/AppStateContext';
+import type { WithdrawalRequest } from '../../types/domain';
 import { formatQty } from '../../utils/tradingMath';
 
 export const AdminWithdrawalsPage: React.FC = () => {
@@ -15,6 +20,8 @@ export const AdminWithdrawalsPage: React.FC = () => {
   const [tab, setTab] = useState<'history' | 'queue'>('history');
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyWithdrawalId, setBusyWithdrawalId] = useState<string | null>(null);
+  const [confirmApproveWithdrawal, setConfirmApproveWithdrawal] =
+    useState<WithdrawalRequest | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const profileMap = useMemo(() => new Map(profiles.map((p) => [p.id, p])), [profiles]);
@@ -137,50 +144,162 @@ export const AdminWithdrawalsPage: React.FC = () => {
                           {w.memoOrTag ? ` (Tag: ${w.memoOrTag})` : ''}
                         </dd>
                       </div>
+                      <div>
+                        <dt className="text-[#686D76] dark:text-[#7E828A]">Risk Level</dt>
+                        <dd
+                          className={`font-semibold uppercase mt-0.5 ${
+                            w.riskLevel === 'high'
+                              ? 'text-[#F0525E]'
+                              : w.riskLevel === 'medium'
+                                ? 'text-[#D97706]'
+                                : 'text-[#10C478]'
+                          }`}
+                        >
+                          {w.riskLevel}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[#686D76] dark:text-[#7E828A]">Security Verification</dt>
+                        <dd
+                          className={`font-semibold mt-0.5 ${
+                            w.twoFactorVerified ? 'text-[#10C478]' : 'text-[#D97706]'
+                          }`}
+                        >
+                          {w.twoFactorVerified ? '2FA Verified' : 'Password only (2FA not verified)'}
+                        </dd>
+                      </div>
                     </dl>
 
-                    {w.status === 'PENDING_ADMIN_APPROVAL' && (
-                      <>
-                        <div>
-                          <label
-                            htmlFor={`wd-note-${w.id}`}
-                            className="block text-xs font-medium mb-1"
-                          >
-                            Legacy Rejection Reason
-                          </label>
-                          <input
-                            id={`wd-note-${w.id}`}
-                            type="text"
-                            value={notes[w.id] ?? ''}
-                            onChange={(e) =>
-                              setNotes((prev) => ({ ...prev, [w.id]: e.target.value }))
-                            }
-                            placeholder="Enter reason to release reserved funds"
-                            className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          disabled={busyWithdrawalId === w.id}
-                          onClick={async () => {
-                            setBusyWithdrawalId(w.id);
-                            try {
-                              const res = await reviewWithdrawal(
-                                w.id,
-                                'rejected',
-                                notes[w.id] ?? ''
-                              );
-                              setFeedback({ ok: res.ok, text: res.message });
-                            } finally {
-                              setBusyWithdrawalId(null);
-                            }
-                          }}
-                          className="w-full h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
-                        >
-                          Reject &amp; Release Reserved Funds
-                        </button>
-                      </>
+                    {w.approvals.length > 0 && (
+                      <div className="rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] p-3 space-y-2 text-xs">
+                        <p className="font-semibold text-[#686D76] dark:text-[#9CA0A8]">
+                          Prior Approval History ({w.approvals.length})
+                        </p>
+                        <ul className="space-y-1.5">
+                          {w.approvals.map((a, idx) => (
+                            <li
+                              key={`${w.id}-app-${idx}`}
+                              className="flex items-start justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-semibold">{a.adminLabel}</span>{' '}
+                                <span
+                                  className={
+                                    a.decision === 'approved'
+                                      ? 'text-[#10C478] font-medium'
+                                      : 'text-[#F0525E] font-medium'
+                                  }
+                                >
+                                  ({a.decision})
+                                </span>
+                                {a.note && (
+                                  <p className="text-[#686D76] dark:text-[#7E828A] break-words">
+                                    {a.note}
+                                  </p>
+                                )}
+                              </div>
+                              <span className="font-mono-num text-[#686D76] dark:text-[#7E828A] whitespace-nowrap">
+                                {new Date(a.createdAt).toLocaleString()}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
+
+                    {w.status === 'PENDING_ADMIN_APPROVAL' && (() => {
+                      const requiresElevatedConfirm =
+                        !w.twoFactorVerified ||
+                        w.riskLevel === 'high' ||
+                        w.requiredApprovals === 2;
+                      return (
+                        <>
+                          {requiresElevatedConfirm && (
+                            <div
+                              role="alert"
+                              className="rounded-xl border border-[#D97706]/40 bg-[#D97706]/10 p-3 text-xs text-[#92400E] dark:text-[#FCD34D] space-y-1"
+                            >
+                              <p className="font-semibold">
+                                Single-Admin Elevated-Risk Review
+                              </p>
+                              <p>
+                                {!w.twoFactorVerified
+                                  ? '2FA was not verified for this withdrawal (password-only fallback). '
+                                  : ''}
+                                {w.requiredApprovals === 2
+                                  ? 'This legacy record previously required two separate administrators. '
+                                  : ''}
+                                Verify the destination address, amount, and customer identity before approving. This action is logged in the audit trail.
+                              </p>
+                            </div>
+                          )}
+                          <div>
+                            <label
+                              htmlFor={`wd-note-${w.id}`}
+                              className="block text-xs font-medium mb-1"
+                            >
+                              Review / Rejection Note (required if rejecting)
+                            </label>
+                            <input
+                              id={`wd-note-${w.id}`}
+                              type="text"
+                              value={notes[w.id] ?? ''}
+                              onChange={(e) =>
+                                setNotes((prev) => ({ ...prev, [w.id]: e.target.value }))
+                              }
+                              placeholder="Optional approval note, or required reason to reject"
+                              className="w-full h-10 px-3 rounded-xl bg-[#F4F5F7] dark:bg-[#0B0C0E] border border-[#D4D7DF] dark:border-[#2B2C32] text-xs"
+                            />
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={busyWithdrawalId === w.id}
+                              onClick={async () => {
+                                if (requiresElevatedConfirm) {
+                                  setConfirmApproveWithdrawal(w);
+                                  return;
+                                }
+                                setBusyWithdrawalId(w.id);
+                                try {
+                                  const res = await reviewWithdrawal(
+                                    w.id,
+                                    'approved',
+                                    notes[w.id] ?? ''
+                                  );
+                                  setFeedback({ ok: res.ok, text: res.message });
+                                } finally {
+                                  setBusyWithdrawalId(null);
+                                }
+                              }}
+                              className="w-full h-10 rounded-full bg-[#10C478] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                            >
+                              Approve Withdrawal
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyWithdrawalId === w.id}
+                              onClick={async () => {
+                                setBusyWithdrawalId(w.id);
+                                try {
+                                  const res = await reviewWithdrawal(
+                                    w.id,
+                                    'rejected',
+                                    notes[w.id] ?? ''
+                                  );
+                                  setFeedback({ ok: res.ok, text: res.message });
+                                } finally {
+                                  setBusyWithdrawalId(null);
+                                }
+                              }}
+                              className="w-full h-10 rounded-full bg-[#F0525E] text-white text-xs font-semibold hover:opacity-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                            >
+                              Reject &amp; Release Reserved Funds
+                            </button>
+                          </div>
+                        </>
+                      );
+                    })()}
 
                     {(w.status === 'APPROVED' || w.status === 'FAILED' || w.status === 'PROCESSING') && (
                       <button
@@ -276,6 +395,66 @@ export const AdminWithdrawalsPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {confirmApproveWithdrawal && (() => {
+        const w = confirmApproveWithdrawal;
+        const customer = profileMap.get(w.userId);
+        return (
+          <ConfirmDialog
+            open={true}
+            title="Confirm Single-Admin Withdrawal Approval"
+            description="Dual control previously applied to this record to protect against missing 2FA or high-value payouts. Confirm you have verified the customer identity, amount, and destination address before approving."
+            details={[
+              {
+                label: 'Customer',
+                value: `${customer?.fullName ?? 'Customer'} (ID ${customer?.publicUserId ?? w.userId})`,
+              },
+              {
+                label: 'Gross / Net Amount',
+                value: `${formatQty(w.grossAmount)} ${w.assetSymbol} / ${formatQty(w.netAmount)} ${w.assetSymbol}`,
+              },
+              {
+                label: 'Network',
+                value: w.networkCode,
+              },
+              {
+                label: 'Destination',
+                value: `${w.destinationAddress}${w.memoOrTag ? ` (Tag: ${w.memoOrTag})` : ''}`,
+              },
+              {
+                label: 'Risk Level',
+                value: w.riskLevel.toUpperCase(),
+              },
+              {
+                label: '2FA Verification',
+                value: w.twoFactorVerified ? 'Verified' : 'NOT verified (password fallback)',
+              },
+              {
+                label: 'Legacy Required Approvals',
+                value: String(w.requiredApprovals),
+              },
+            ]}
+            confirmLabel="Confirm & Approve Withdrawal"
+            confirmTone="danger"
+            confirmDisabled={busyWithdrawalId === w.id}
+            onCancel={() => setConfirmApproveWithdrawal(null)}
+            onConfirm={async () => {
+              setBusyWithdrawalId(w.id);
+              try {
+                const res = await reviewWithdrawal(
+                  w.id,
+                  'approved',
+                  notes[w.id] ?? ''
+                );
+                setFeedback({ ok: res.ok, text: res.message });
+              } finally {
+                setBusyWithdrawalId(null);
+                setConfirmApproveWithdrawal(null);
+              }
+            }}
+          />
+        );
+      })()}
     </AdminLayout>
   );
 };

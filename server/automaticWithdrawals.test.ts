@@ -308,6 +308,14 @@ function createAutoWithdrawalMockDb() {
             if (b) b.available = String(params[0]);
             return { rows: [], rowCount: b ? 1 : 0 };
           }
+          if (s.startsWith('UPDATE public.wallet_balances SET available = $1, reserved = $2, updated_at = NOW() WHERE id = $3')) {
+            const b = state.walletBalances.find((r) => r.id === params[2]);
+            if (b) {
+              b.available = String(params[0]);
+              b.reserved = String(params[1]);
+            }
+            return { rows: [], rowCount: b ? 1 : 0 };
+          }
 
           if (s.includes('FROM public.company_inventory WHERE asset_symbol = $1')) {
             const inv = state.companyInventory.find((i) => i.asset_symbol === params[0]);
@@ -361,6 +369,70 @@ function createAutoWithdrawalMockDb() {
             state.withdrawals.push(row);
             return { rows: [row], rowCount: 1 };
           }
+          if (s.startsWith('UPDATE public.withdrawals SET status = \'REJECTED\', rejection_reason = $2, updated_at = NOW() WHERE id = $1 RETURNING *')) {
+            const w = state.withdrawals.find((r) => r.id === params[0]);
+            if (w) {
+              w.status = 'REJECTED';
+              w.rejection_reason = params[1];
+              w.updated_at = new Date().toISOString();
+            }
+            return { rows: w ? [w] : [], rowCount: w ? 1 : 0 };
+          }
+          if (s.startsWith('UPDATE public.withdrawals SET status = $2, updated_at = NOW() WHERE id = $1 RETURNING *')) {
+            const w = state.withdrawals.find((r) => r.id === params[0]);
+            if (w) {
+              w.status = params[1];
+              w.updated_at = new Date().toISOString();
+            }
+            return { rows: w ? [w] : [], rowCount: w ? 1 : 0 };
+          }
+          if (s.startsWith('SELECT decision FROM public.withdrawal_approvals WHERE withdrawal_id = $1 AND admin_user_id = $2 LIMIT 1')) {
+            const a = state.withdrawalApprovals.find(
+              (r) => r.withdrawal_id === params[0] && r.admin_user_id === params[1]
+            );
+            return { rows: a ? [{ decision: a.decision }] : [], rowCount: a ? 1 : 0 };
+          }
+          if (s.startsWith('SELECT COUNT(*)::text AS cnt FROM public.withdrawal_approvals WHERE withdrawal_id = $1 AND decision = \'approved\'')) {
+            const cnt = state.withdrawalApprovals.filter(
+              (r) => r.withdrawal_id === params[0] && r.decision === 'approved'
+            ).length;
+            return { rows: [{ cnt: String(cnt) }], rowCount: 1 };
+          }
+          if (s.startsWith('INSERT INTO public.withdrawal_approvals')) {
+            const duplicate = state.withdrawalApprovals.some(
+              (r) => r.withdrawal_id === params[0] && r.admin_user_id === params[1]
+            );
+            if (duplicate) {
+              const err = new Error('duplicate key value violates unique constraint "withdrawal_approvals_withdrawal_id_admin_user_id_key"') as Error & { code?: string };
+              err.code = '23505';
+              throw err;
+            }
+            const row = {
+              id: crypto.randomUUID(),
+              withdrawal_id: params[0],
+              admin_user_id: params[1],
+              decision: params[2],
+              note: params[3],
+              created_at: new Date().toISOString(),
+            };
+            state.withdrawalApprovals.push(row);
+            return { rows: [row], rowCount: 1 };
+          }
+          if (s.includes('FROM public.withdrawal_approvals wa')) {
+            const ids = Array.isArray(params[0]) ? params[0] : [];
+            const rows = state.withdrawalApprovals
+              .filter((r) => ids.includes(r.withdrawal_id))
+              .map((r) => ({
+                withdrawal_id: r.withdrawal_id,
+                admin_user_id: r.admin_user_id,
+                decision: r.decision,
+                note: r.note,
+                created_at: r.created_at,
+                admin_name: 'Finance Admin',
+                admin_role: 'finance_admin',
+              }));
+            return { rows, rowCount: rows.length };
+          }
           if (s.includes('FROM public.withdrawal_approvals')) {
             return { rows: [], rowCount: 0 };
           }
@@ -403,6 +475,32 @@ function createAutoWithdrawalMockDb() {
           }
 
           if (s.startsWith('INSERT INTO public.ledger_entries')) {
+            if (s.includes('release_withdrawal_reserve')) {
+              const releaseRow = {
+                id: crypto.randomUUID(),
+                transaction_id: params[0],
+                user_id: params[1],
+                asset_symbol: params[2],
+                bucket: 'reserved',
+                delta_amount: params[3],
+                balance_after: params[4],
+                entry_role: 'release_withdrawal_reserve',
+                created_at: new Date().toISOString(),
+              };
+              const restoreRow = {
+                id: crypto.randomUUID(),
+                transaction_id: params[0],
+                user_id: params[1],
+                asset_symbol: params[2],
+                bucket: 'available',
+                delta_amount: params[5],
+                balance_after: params[6],
+                entry_role: 'restore_available_balance',
+                created_at: new Date().toISOString(),
+              };
+              state.ledgerEntries.push(releaseRow, restoreRow);
+              return { rows: [releaseRow, restoreRow], rowCount: 2 };
+            }
             const le = {
               id: crypto.randomUUID(),
               transaction_id: params[0],
@@ -468,10 +566,27 @@ function createAutoWithdrawalMockDb() {
             return { rows: [run], rowCount: 1 };
           }
 
-          if (
-            s.startsWith('INSERT INTO public.admin_audit_logs') ||
-            s.startsWith('INSERT INTO public.notifications')
-          ) {
+          if (s.startsWith('INSERT INTO public.admin_audit_logs')) {
+            const actionMatch = s.match(/VALUES \(\$1, \$2, '([^']+)'/);
+            state.adminAuditLogs.push({
+              id: crypto.randomUUID(),
+              admin_user_id: params[0],
+              admin_label: params[1],
+              action: actionMatch ? actionMatch[1] : params[2],
+              details: actionMatch ? params[5] : params[6],
+              record_id: actionMatch ? params[4] : params[5],
+              created_at: new Date().toISOString(),
+            });
+            return { rows: [], rowCount: 1 };
+          }
+          if (s.startsWith('INSERT INTO public.notifications')) {
+            state.notifications.push({
+              id: crypto.randomUUID(),
+              user_id: params[0],
+              title: params[1],
+              message: params[2],
+              created_at: new Date().toISOString(),
+            });
             return { rows: [], rowCount: 1 };
           }
 
@@ -953,5 +1068,211 @@ test('Automatic withdrawals: immediate COMPLETED settlement, inventory & fee acc
     const totpBody = (await totpRes.json()) as { ok: boolean; data: { status: string; twoFactorVerified: boolean } };
     assert.equal(totpBody.data.status, 'COMPLETED');
     assert.equal(totpBody.data.twoFactorVerified, true);
+  });
+});
+
+test('Legacy withdrawal single-admin review: PENDING_ADMIN_APPROVAL with required_approvals=2, prior approval preservation, audit trail, idempotency, rejection release, and REQUESTED/RISK_REVIEW guard', async () => {
+  const db = createAutoWithdrawalMockDb();
+  const actors = new Map<string, TestActor>([
+    [
+      db.adminId,
+      {
+        userId: db.adminId,
+        email: 'admin@example.com',
+        fullName: 'Single Admin',
+        role: 'super_admin',
+        accountStatus: 'active',
+        kycStatus: 'approved',
+        twoFactorEnabled: false,
+      },
+    ],
+  ]);
+  const authMiddleware = makeAuthMiddleware(() => actors.get(db.adminId)!, actors);
+  const router = createWithdrawalsRouter({
+    pool: db.pool,
+    authMiddleware,
+    totpEncryptionKey: db.totpKey,
+    verifyPasswordFn: async () => true,
+  });
+
+  const makeLegacyWd = (id: string, status: string, overrides: Record<string, unknown> = {}) => ({
+    id,
+    user_id: db.customerAId,
+    asset_symbol: 'USDT',
+    network_code: 'TRC-20',
+    destination_address: 'T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb',
+    memo_or_tag: null,
+    gross_amount: '100.000000000000000000',
+    network_fee: '1.000000000000000000',
+    platform_fee: '0.500000000000000000',
+    net_amount: '98.500000000000000000',
+    two_factor_verified: false,
+    risk_level: 'high',
+    kyt_status: 'passed',
+    required_approvals: 2,
+    custody_tx_id: null,
+    tx_hash: null,
+    confirmations: 0,
+    required_confirmations: 20,
+    status,
+    failure_reason: null,
+    rejection_reason: null,
+    idempotency_key: `legacy-idem-${id}`,
+    created_at: '2026-11-01T00:00:00.000Z',
+    updated_at: '2026-11-01T00:00:00.000Z',
+    ...overrides,
+  });
+
+  const wdApproveId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const wdPriorId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const wdRejectId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const wdRequestedId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const wdRiskReviewId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const wdCompletedId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+
+  const balA = db.getState().walletBalances.find((b) => b.user_id === db.customerAId && b.asset_symbol === 'USDT')!;
+  balA.available = '900.000000000000000000';
+  balA.reserved = '100.000000000000000000';
+
+  db.getState().withdrawals.push(
+    makeLegacyWd(wdApproveId, 'PENDING_ADMIN_APPROVAL'),
+    makeLegacyWd(wdPriorId, 'PENDING_ADMIN_APPROVAL'),
+    makeLegacyWd(wdRejectId, 'PENDING_ADMIN_APPROVAL'),
+    makeLegacyWd(wdRequestedId, 'REQUESTED'),
+    makeLegacyWd(wdRiskReviewId, 'RISK_REVIEW'),
+    makeLegacyWd(wdCompletedId, 'COMPLETED')
+  );
+  // Pre-seed a prior approval row by the SAME admin on wdPriorId to simulate legacy half-approved record
+  db.getState().withdrawalApprovals.push({
+    id: crypto.randomUUID(),
+    withdrawal_id: wdPriorId,
+    admin_user_id: db.adminId,
+    decision: 'approved',
+    note: 'Earlier first approval',
+    created_at: '2026-11-02T00:00:00.000Z',
+  });
+
+  await withServer(router, async (baseUrl) => {
+    // 1. Fresh legacy required_approvals=2, two_factor_verified=false -> APPROVED by single admin with explicit audit details
+    const approveRes = await fetch(`${baseUrl}/api/admin/withdrawals/${wdApproveId}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-actor-id': db.adminId,
+        'Idempotency-Key': 'rev-legacy-1',
+      },
+      body: JSON.stringify({ decision: 'approved', note: 'Verified manually' }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approveBody = (await approveRes.json()) as {
+      ok: boolean;
+      data: { status: string; riskLevel: string; twoFactorVerified: boolean; txHash: string | null; approvals: unknown[] };
+    };
+    assert.equal(approveBody.data.status, 'APPROVED');
+    assert.equal(approveBody.data.riskLevel, 'high');
+    assert.equal(approveBody.data.twoFactorVerified, false);
+    assert.equal(approveBody.data.txHash, null);
+    assert.equal(approveBody.data.approvals.length, 1);
+
+    const approveAudit = db.getState().adminAuditLogs.find((a) => a.record_id === wdApproveId)!;
+    assert.equal(approveAudit.action, 'WITHDRAWAL_APPROVED');
+    assert.match(String(approveAudit.details), /risk_level=high/);
+    assert.match(String(approveAudit.details), /two_factor_verified=false/);
+    assert.match(String(approveAudit.details), /legacy_required_approvals=2/);
+    assert.match(String(approveAudit.details), /single_admin_override=true/);
+    assert.match(String(approveAudit.details), /2FA not verified/);
+
+    // 2. Idempotency replay returns cached 200; conflicting payload returns 409
+    const replayRes = await fetch(`${baseUrl}/api/admin/withdrawals/${wdApproveId}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-actor-id': db.adminId,
+        'Idempotency-Key': 'rev-legacy-1',
+      },
+      body: JSON.stringify({ decision: 'approved', note: 'Verified manually' }),
+    });
+    assert.equal(replayRes.status, 200);
+
+    const conflictRes = await fetch(`${baseUrl}/api/admin/withdrawals/${wdApproveId}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-actor-id': db.adminId,
+        'Idempotency-Key': 'rev-legacy-1',
+      },
+      body: JSON.stringify({ decision: 'rejected', note: 'Different decision' }),
+    });
+    assert.equal(conflictRes.status, 409);
+
+    // 3. Pre-existing approval row by SAME admin -> APPROVED without duplicate UNIQUE error; original row preserved
+    const priorRes = await fetch(`${baseUrl}/api/admin/withdrawals/${wdPriorId}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-actor-id': db.adminId,
+        'Idempotency-Key': 'rev-legacy-prior',
+      },
+      body: JSON.stringify({ decision: 'approved', note: 'Completing legacy record' }),
+    });
+    assert.equal(priorRes.status, 200);
+    const priorBody = (await priorRes.json()) as { ok: boolean; data: { status: string; approvals: Array<{ note: string }> } };
+    assert.equal(priorBody.data.status, 'APPROVED');
+    assert.equal(priorBody.data.approvals.length, 1);
+    assert.equal(priorBody.data.approvals[0].note, 'Earlier first approval');
+    const priorAudit = db.getState().adminAuditLogs.find((a) => a.record_id === wdPriorId)!;
+    assert.match(String(priorAudit.details), /prior_approval_by_same_admin=true/);
+
+    // 4. Rejecting requires non-empty note; valid reject releases reserved -> available and logs ledger entries
+    const emptyRejectRes = await fetch(`${baseUrl}/api/admin/withdrawals/${wdRejectId}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-actor-id': db.adminId,
+        'Idempotency-Key': 'rev-legacy-reject-empty',
+      },
+      body: JSON.stringify({ decision: 'rejected', note: '   ' }),
+    });
+    assert.equal(emptyRejectRes.status, 400);
+
+    const rejectRes = await fetch(`${baseUrl}/api/admin/withdrawals/${wdRejectId}/review`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-actor-id': db.adminId,
+        'Idempotency-Key': 'rev-legacy-reject',
+      },
+      body: JSON.stringify({ decision: 'rejected', note: 'Could not verify destination' }),
+    });
+    assert.equal(rejectRes.status, 200);
+    const rejectBody = (await rejectRes.json()) as { ok: boolean; data: { status: string; rejectionReason: string } };
+    assert.equal(rejectBody.data.status, 'REJECTED');
+    assert.equal(rejectBody.data.rejectionReason, 'Could not verify destination');
+    assert.equal(Number(balA.available), 1000);
+    assert.equal(Number(balA.reserved), 0);
+    assert.ok(db.getState().ledgerEntries.some((e) => e.entry_role === 'release_withdrawal_reserve'));
+    assert.ok(db.getState().ledgerEntries.some((e) => e.entry_role === 'restore_available_balance'));
+    assert.ok(db.getState().adminAuditLogs.some((a) => a.record_id === wdRejectId && a.action === 'WITHDRAWAL_REJECTED'));
+    assert.ok(db.getState().notifications.some((n) => String(n.title).includes('Rejected')));
+
+    // 5. REQUESTED, RISK_REVIEW, and COMPLETED must remain blocked with 409 INVALID_TRANSITION
+    for (const [id, label] of [
+      [wdRequestedId, 'REQUESTED'],
+      [wdRiskReviewId, 'RISK_REVIEW'],
+      [wdCompletedId, 'COMPLETED'],
+    ] as const) {
+      const blockedRes = await fetch(`${baseUrl}/api/admin/withdrawals/${id}/review`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-actor-id': db.adminId,
+          'Idempotency-Key': `rev-blocked-${label}`,
+        },
+        body: JSON.stringify({ decision: 'approved', note: 'Should be blocked' }),
+      });
+      assert.equal(blockedRes.status, 409, `${label} should return 409`);
+      const blockedBody = (await blockedRes.json()) as { code: string };
+      assert.equal(blockedBody.code, 'INVALID_TRANSITION');
+    }
   });
 });

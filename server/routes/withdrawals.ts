@@ -881,7 +881,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
     })
   );
 
-  // Admin: approve (with dual-control enforcement) or reject withdrawal
+  // Admin: approve (single-admin review for PENDING_ADMIN_APPROVAL) or reject withdrawal
   router.post(
     '/admin/withdrawals/:id/review',
     auth,
@@ -966,17 +966,30 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
             } as const;
           }
 
-          const existingApp = await client.query(
-            `SELECT 1 FROM public.withdrawal_approvals WHERE withdrawal_id = $1 AND admin_user_id = $2 LIMIT 1`,
+          const existingApp = await client.query<{ decision: string }>(
+            `SELECT decision FROM public.withdrawal_approvals WHERE withdrawal_id = $1 AND admin_user_id = $2 LIMIT 1`,
             [wdId, actor.userId]
           );
-          if (existingApp.rows.length > 0) {
-            return {
-              status: 409,
-              code: 'DUAL_CONTROL_VIOLATION',
-              message: 'Dual control rule: the same administrator cannot review the same withdrawal twice.',
-            } as const;
-          }
+          const hasPriorApprovalByActor = existingApp.rows.length > 0;
+          const priorActorDecision = hasPriorApprovalByActor
+            ? String(existingApp.rows[0].decision)
+            : null;
+          const legacyRequiredApprovals = Number(wd.required_approvals);
+          const isLegacyDualControl = legacyRequiredApprovals > 1;
+          const isTwoFactorVerified = Boolean(wd.two_factor_verified);
+          const riskLevel = String(wd.risk_level ?? 'high');
+          const singleAdminReviewContext = [
+            `risk_level=${riskLevel}`,
+            `two_factor_verified=${isTwoFactorVerified}`,
+            `legacy_required_approvals=${legacyRequiredApprovals}`,
+            ...(isLegacyDualControl ? ['single_admin_override=true'] : []),
+            ...(hasPriorApprovalByActor
+              ? [`prior_approval_by_same_admin=true`, `prior_decision=${priorActorDecision}`]
+              : []),
+            ...(!isTwoFactorVerified
+              ? ['security_note=2FA not verified; single-admin review replaced legacy dual control']
+              : []),
+          ].join(', ');
 
           const profRes = await client.query<{ public_user_id: string; account_status: AccountStatus }>(
             `SELECT public_user_id, account_status FROM public.profiles WHERE id = $1 FOR KEY SHARE`,
@@ -984,11 +997,14 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
           );
           const customer = profRes.rows[0];
 
-          await client.query(
-            `INSERT INTO public.withdrawal_approvals (withdrawal_id, admin_user_id, decision, note)
-             VALUES ($1, $2, $3, $4)`,
-            [wdId, actor.userId, normalizedDecision, cleanedNote || 'Approved for external settlement']
-          );
+          // Preserve any existing approval row (UNIQUE (withdrawal_id, admin_user_id)); record re-review in append-only admin_audit_logs
+          if (!hasPriorApprovalByActor) {
+            await client.query(
+              `INSERT INTO public.withdrawal_approvals (withdrawal_id, admin_user_id, decision, note)
+               VALUES ($1, $2, $3, $4)`,
+              [wdId, actor.userId, normalizedDecision, cleanedNote || 'Approved for external settlement']
+            );
+          }
 
           if (normalizedDecision === 'rejected') {
             const balRes = await client.query<{ id: string; available: string; reserved: string }>(
@@ -1069,7 +1085,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
                 ownerUserId,
                 customer?.public_user_id ?? null,
                 wdId,
-                `Rejected withdrawal of ${wd.gross_amount} ${wd.asset_symbol}. Reason: ${cleanedNote}`,
+                `Rejected withdrawal of ${wd.gross_amount} ${wd.asset_symbol}. Reason: ${cleanedNote}. (${singleAdminReviewContext})`,
               ]
             );
 
@@ -1092,7 +1108,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
             } as const;
           }
 
-          // Approved decision: check if required_approvals count is met; never fabricate txHash or COMPLETED
+          // Single-admin review for PENDING_ADMIN_APPROVAL (including legacy required_approvals = 2); never fabricate txHash or COMPLETED
           const countRes = await client.query<{ cnt: string }>(
             `SELECT COUNT(*)::text AS cnt
              FROM public.withdrawal_approvals
@@ -1100,8 +1116,9 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
             [wdId]
           );
           const approvedCount = Number(countRes.rows[0]?.cnt ?? 0);
+          const effectiveRequiredApprovals = 1;
           const nextStatus: WithdrawalStatus =
-            approvedCount >= Number(wd.required_approvals) ? 'APPROVED' : 'PENDING_ADMIN_APPROVAL';
+            approvedCount >= effectiveRequiredApprovals ? 'APPROVED' : 'PENDING_ADMIN_APPROVAL';
 
           const updatedWd = await client.query(
             `UPDATE public.withdrawals
@@ -1123,7 +1140,7 @@ export function createWithdrawalsRouter(options?: WithdrawalsRouterOptions): Rou
               ownerUserId,
               customer?.public_user_id ?? null,
               wdId,
-              `Recorded approval for ${wd.gross_amount} ${wd.asset_symbol} withdrawal (status: ${nextStatus}).`,
+              `Recorded approval for ${wd.gross_amount} ${wd.asset_symbol} withdrawal (status: ${nextStatus}). (${singleAdminReviewContext})`,
             ]
           );
 

@@ -44,7 +44,7 @@ export function assessWithdrawalRisk(params: {
       : params.grossAmount * Math.max(params.estimatedUsdtPrice, 0);
 
   if (!params.twoFactorVerified || usdtValue >= HIGH_RISK_USDT_EQUIVALENT) {
-    return { riskLevel: 'high', requiredApprovals: 2 };
+    return { riskLevel: 'high', requiredApprovals: 1 };
   }
   if (usdtValue >= 1000) {
     return { riskLevel: 'medium', requiredApprovals: 1 };
@@ -362,14 +362,6 @@ export function applyWithdrawalApprovalDecision(params: {
       error: `Withdrawal cannot be reviewed in status ${params.withdrawal.status}.`,
     };
   }
-  if (
-    params.withdrawal.approvals.some((a) => a.adminUserId === params.adminUserId)
-  ) {
-    return {
-      ok: false,
-      error: 'Dual control rule: the same administrator cannot approve the same withdrawal twice.',
-    };
-  }
   if (params.decision === 'rejected' && !params.note.trim()) {
     return {
       ok: false,
@@ -377,17 +369,23 @@ export function applyWithdrawalApprovalDecision(params: {
     };
   }
 
-  const nextApprovals = [
-    ...params.withdrawal.approvals,
-    {
-      adminUserId: params.adminUserId,
-      adminLabel: params.adminLabel,
-      role: params.adminRole,
-      decision: params.decision,
-      note: params.note.trim(),
-      createdAt: params.nowIso,
-    },
-  ];
+  const hasPriorEntryByAdmin = params.withdrawal.approvals.some(
+    (a) => a.adminUserId === params.adminUserId
+  );
+  // Preserve existing approval history; avoid duplicating an existing entry by the same admin.
+  const nextApprovals = hasPriorEntryByAdmin
+    ? params.withdrawal.approvals
+    : [
+        ...params.withdrawal.approvals,
+        {
+          adminUserId: params.adminUserId,
+          adminLabel: params.adminLabel,
+          role: params.adminRole,
+          decision: params.decision,
+          note: params.note.trim(),
+          createdAt: params.nowIso,
+        },
+      ];
 
   if (params.decision === 'rejected') {
     return {
@@ -403,8 +401,9 @@ export function applyWithdrawalApprovalDecision(params: {
   }
 
   const approvedCount = nextApprovals.filter((a) => a.decision === 'approved').length;
+  const effectiveRequiredApprovals = 1;
   const nextStatus =
-    approvedCount >= params.withdrawal.requiredApprovals
+    approvedCount >= effectiveRequiredApprovals
       ? 'APPROVED'
       : 'PENDING_ADMIN_APPROVAL';
 
